@@ -43,6 +43,9 @@ ACTIVE_COMPARISONS: frozenset[str] = frozenset({"worsening", "new"})
 # LLM Configuration
 # ============================================================================
 
+# Extractor and judge unless another model is named.
+DEFAULT_MODEL: str = "local:google/gemma-4-31B-it"
+
 # Catalog of supported models organized by provider, with list prices in USD per 1M
 # tokens (standard tier, short context) used to report `token_cost`. A `None` price
 # routes the model without pricing it.
@@ -132,6 +135,7 @@ INDICATIONS_DIR: str = "indications"
 FEWSHOT_DIR: str = "fewshot"
 
 AUX_DIR: str = "aux"
+MATCHING_CONFIG_FILE: str = "matching_config.json"  # config of the last Stage 2 run
 FAILED_REPORTS_FILE: str = "failed_reports.json"  # Stage 1 (extraction)
 FAILED_REPORTS_MATCHING_FILE: str = "failed_reports_matching.json"  # Stage 2
 FAILED_REPORTS_SCORING_FILE: str = "failed_reports_scoring.json"  # Stage 3
@@ -156,7 +160,7 @@ ATTRIBUTE_ERROR_SEVERITIES: tuple[str, ...] = ("major", "minor")
 # an invented change, and the LLM grades the ones that matter.
 ATTRIBUTE_DIMENSIONS_LLM: tuple[str, ...] = ("location", "extent", "grade", "appearance", "diagnosis", "certainty")
 # Keep in sync with `assets/prompts/prompt_attribute_errors.md`; anything else the
-# judge emits is dropped by `inference._normalize_llm_error`.
+# judge emits is dropped by `text_errors._normalize_llm_error`.
 # The finding fields Stage 2 sees (sizes and changes are in the text; significance does not decide a match).
 MATCHING_FINDING_FIELDS: tuple[str, ...] = ("finding_id", "text", "clinical_status", "laterality")
 ATTRIBUTE_DIMENSIONS_LLM_ACCEPTED: tuple[str, ...] = (*ATTRIBUTE_DIMENSIONS_LLM, "comparison", "measurement")

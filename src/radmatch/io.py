@@ -2,9 +2,8 @@
 
 Holds:
 - JSON / text file utilities (read, write, validate-and-load).
-- Pair-discovery helper used by the dataset orchestrators.
-- A small `process_pairs_in_parallel` helper that wraps the
-  ThreadPoolExecutor + tqdm pattern that all three stages need.
+- Loaders that read a directory of reports or stage outputs into `{series_uuid: content}`.
+- `run_per_report`, the thread pool of every stage, in which a report can fail alone.
 - Consistent stage-banner / stage-summary logging helpers.
 """
 
@@ -17,7 +16,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Callable, Iterable, Sequence, TypeVar
+from typing import Callable, Mapping, Sequence, TypeVar
 
 from tqdm import tqdm
 
@@ -28,13 +27,9 @@ R = TypeVar("R")
 
 
 def read_text_file(file_path: Path) -> str | None:
-    """Read and validate text from a file. Returns None if empty or unreadable."""
+    """Read stripped text from a file: empty string for an empty file, None for an unreadable one."""
     try:
-        text = file_path.read_text(encoding="utf-8").strip()
-        if not text:
-            logger.warning("Empty file: %s", file_path.name)
-            return None
-        return text
+        return file_path.read_text(encoding="utf-8").strip()
     except (FileNotFoundError, PermissionError, UnicodeDecodeError, OSError) as exc:
         logger.error("Failed to read %s: %s", file_path.name, exc)
         return None
@@ -87,55 +82,72 @@ def save_json(data: object, path: Path, indent: int = 2, ensure_ascii: bool = Fa
     os.replace(tmp_path, path)
 
 
-def load_indications(indications_dir: Path | None) -> dict[str, str]:
-    """Load `<series_uuid>.txt` indication files into a dict.
-
-    Empty dict when the directory is None or missing; empty string per unreadable
-    file. Callers treat a missing indication as a no-op.
-    """
-    if indications_dir is None:
-        return {}
-    try:
-        paths = list(indications_dir.glob("*.txt"))
-    except (FileNotFoundError, NotADirectoryError):
-        return {}
-    return {path.stem: read_text_file(path) or "" for path in paths}
+def load_texts(directory: Path) -> dict[str, str | None]:
+    """Read every `<series_uuid>.txt` of a directory, stripped; None for an unreadable file."""
+    paths = sorted(directory.glob("*.txt"))
+    if not paths:
+        raise ValueError(f"No .txt files found in {directory}")
+    return {path.stem: read_text_file(path) for path in paths}
 
 
-def resolve_indications_dir(explicit: Path | None, results_dir: Path) -> Path | None:
-    """Explicit override, else `<results_dir>/indications/` if it exists.
-
-    Lets `match` / `score` reuse what `extract_findings` copied in, without
-    re-supplying `--indications`.
-    """
-    from radmatch import constants
-
-    if explicit is not None:
-        return explicit
-    fallback = results_dir / constants.INDICATIONS_DIR
-    return fallback if fallback.exists() else None
+def save_texts(texts: Mapping[str, str | None], directory: Path) -> None:
+    """Write each text to `<series_uuid>.txt`, leaving out the unreadable ones."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for series_uuid, text in texts.items():
+        if text is not None:
+            (directory / f"{series_uuid}.txt").write_text(text, encoding="utf-8")
 
 
-def filter_files_needing_processing(
-    input_files: list[Path],
-    output_dir: Path,
-    output_extension: str = ".json",
-) -> tuple[list[Path], int]:
-    """Partition `input_files` into (files needing processing, skipped count).
+def add_missing_predictions(
+    predictions: Mapping[str, str | None], references: Mapping[str, object]
+) -> dict[str, str | None]:
+    """`predictions`, plus None for every reference without one, so that it is listed as failed."""
+    missing = [s for s in references if s not in predictions]
+    if missing:
+        logger.warning("%d reference(s) have no prediction and are listed as failed.", len(missing))
+    return {**predictions, **dict.fromkeys(missing)}
 
-    A file is skipped if `output_dir/<stem><output_extension>` already exists.
-    """
-    files_to_process: list[Path] = []
-    skipped_count = 0
-    for input_file in input_files:
-        if (output_dir / f"{input_file.stem}{output_extension}").exists():
-            skipped_count += 1
-        else:
-            files_to_process.append(input_file)
 
-    if skipped_count > 0:
-        logger.info("Skipping %d report files that already have outputs", skipped_count)
-    return files_to_process, skipped_count
+def load_json_dir(directory: Path) -> dict[str, object]:
+    """Read every `<series_uuid>.json` of a directory, without the unreadable ones."""
+    contents = {path.stem: load_json(path, raise_on_error=False) for path in sorted(directory.glob("*.json"))}
+    return {series_uuid: content for series_uuid, content in contents.items() if content is not None}
+
+
+def discard_changed_inputs(inputs: Mapping[str, str], directory: Path, suffix: str, adopt_unrecorded: bool) -> None:
+    """Drop the `<series_uuid><suffix>` outputs of a stage whose input fingerprint is not the one recorded
+    in `<directory>_inputs.json`, then record `inputs`. An output without a recorded input is kept only
+    with `adopt_unrecorded`, and a warning."""
+    inputs_path = directory.parent / f"{directory.name}_inputs.json"
+    recorded = load_json(inputs_path) if inputs_path.exists() else {}
+    changed = [
+        path
+        for s, digest in inputs.items()
+        if recorded.get(s, digest if adopt_unrecorded else None) != digest
+        and (path := directory / f"{s}{suffix}").exists()
+    ]
+    for path in changed:
+        path.unlink()
+    if changed:
+        logger.info("%d report(s) in %s have new inputs; re-extracting", len(changed), directory.name)
+    unrecorded = sum(1 for s in inputs if s not in recorded and (directory / f"{s}{suffix}").exists())
+    if unrecorded:
+        logger.warning(
+            "%d report(s) in %s were extracted by a version that did not record its inputs and are reused as they are. "
+            "If these reports changed since, delete their files there.",
+            unrecorded,
+            directory.name,
+        )
+    save_json({**recorded, **inputs}, inputs_path)
+
+
+def save_failures(failures: Sequence[dict], path: Path) -> None:
+    """Record the reports a stage failed on, replacing those of its previous run."""
+    if failures:
+        save_json(failures, path)
+        logger.info("Saved %d failed reports to: %s", len(failures), path)
+    else:
+        path.unlink(missing_ok=True)
 
 
 # ============================================================================
@@ -171,31 +183,27 @@ def log_stage_summary(title: str, lines: Sequence[str]) -> None:
 
 
 # ============================================================================
-# Parallel pair processing
+# Parallel processing
 # ============================================================================
 
 
-def process_pairs_in_parallel(
-    items: Sequence[T],
-    work_fn: Callable[[T], R],
-    workers: int,
-    desc: str,
-    unit: str = "pair",
-) -> Iterable[R]:
-    """Run `work_fn` over `items` in a thread pool, yielding in completion order.
-
-    Exceptions propagate — `work_fn` owns its own error handling if it wants to
-    fail soft per item.
-    """
-    if not items:
-        return
-    actual_workers = min(workers, len(items))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=actual_workers) as executor:
-        futures = {executor.submit(work_fn, item): item for item in items}
+def run_per_report(
+    series_uuids: Sequence[str], work_fn: Callable[[str], R], workers: int, desc: str
+) -> tuple[dict[str, R], list[dict]]:
+    """Run `work_fn` on every report in a thread pool; return `{series_uuid: result}` and the
+    failures as `{"series_uuid", "reason"}`. A report whose `work_fn` raises is logged, not fatal."""
+    results: dict[str, R] = {}
+    failures: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(work_fn, s): s for s in series_uuids}
         for future in tqdm(
-            concurrent.futures.as_completed(futures),
-            total=len(items),
-            desc=desc,
-            unit=unit,
+            concurrent.futures.as_completed(futures), total=len(futures), desc=desc, unit="report", disable=not futures
         ):
-            yield future.result()
+            series_uuid = futures[future]
+            try:
+                results[series_uuid] = future.result()
+            except Exception as exc:  # noqa: BLE001 — LLM clients can raise anything provider-specific
+                logger.error("[Report %s] %s failed: %s", series_uuid, desc, exc)
+                logger.debug("Traceback:", exc_info=True)
+                failures.append({"series_uuid": series_uuid, "reason": str(exc)})
+    return results, failures

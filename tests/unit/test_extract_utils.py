@@ -4,26 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from radmatch import constants, io
+from radmatch import constants
 from radmatch.finding_extraction import extract_utils
-
-# ============================================================================
-# create_output_directories
-# ============================================================================
-
-
-def test_create_output_directories(tmp_path):
-    gt_dir, pred_dir = extract_utils.create_output_directories(tmp_path / "output")
-    assert gt_dir.exists() and gt_dir.name == constants.FINDINGS_GT_DIR
-    assert pred_dir.exists() and pred_dir.name == constants.FINDINGS_PRED_DIR
-
-
-def test_create_output_directories_idempotent(tmp_path):
-    output_dir = tmp_path / "output"
-    (output_dir / constants.FINDINGS_GT_DIR).mkdir(parents=True)
-    extract_utils.create_output_directories(output_dir)
-    assert (output_dir / constants.FINDINGS_PRED_DIR).exists()
-
 
 # ============================================================================
 # extract_findings_list — normalisation + ID generation
@@ -98,17 +80,6 @@ def test_extract_findings_list_normalises_units_by_exact_match(raw_unit, expecte
     assert extract_utils.extract_findings_list(raw, "s")[0]["measurements"][0]["unit"] == expected
 
 
-def test_extract_findings_list_skips_non_dict_items():
-    raw = [{"text": "ok"}, "garbage", None, 42, {"text": "also ok"}]
-    out = extract_utils.extract_findings_list(raw, "s")
-    assert [f["text"] for f in out] == ["ok", "also ok"]
-
-
-def test_extract_findings_list_raises_on_non_list():
-    with pytest.raises(ValueError):
-        extract_utils.extract_findings_list({"not": "a list"}, "s")
-
-
 # ============================================================================
 # validate_and_normalize_finding
 # ============================================================================
@@ -167,27 +138,3 @@ def test_validate_preserves_status_significance_orthogonality():
     out = extract_utils.validate_and_normalize_finding(finding)
     assert out["clinical_status"] == "normal"
     assert out["clinical_significance"] == "critical"
-
-
-# ============================================================================
-# copy_findings_from_directory
-# ============================================================================
-
-
-def test_copy_findings_skips_existing_and_returns_count(tmp_path):
-    source = tmp_path / "source"
-    target = tmp_path / "target"
-    source.mkdir()
-    target.mkdir()
-    payload = [{"finding_id": "x_1", "text": "f", "clinical_status": "abnormal", "measurements": []}]
-    io.save_json(payload, source / "a.json")
-    io.save_json(payload, source / "b.json")
-    io.save_json(payload, target / "a.json")  # already in target → skipped
-
-    copied = extract_utils.copy_findings_from_directory(source, target)
-    assert copied == 1
-    assert (target / "b.json").exists()
-
-
-def test_copy_findings_missing_source_returns_zero(tmp_path):
-    assert extract_utils.copy_findings_from_directory(tmp_path / "nope", tmp_path / "t") == 0

@@ -132,9 +132,10 @@ def test_load_prompt_missing_file_raises():
     "loader",
     [prompts.load_extraction_fewshot, prompts.load_matching_fewshot, prompts.load_attribute_errors_fewshot],
 )
-def test_fewshot_loaders_return_empty_for_unknown_or_none(loader):
+def test_fewshot_loaders_are_empty_for_none_and_raise_for_unknown(loader):
     assert loader(None) == []
-    assert loader("nonexistent_12345") == []
+    with pytest.raises(ValueError, match="chest-xr"):
+        loader("nonexistent_12345")
 
 
 @pytest.mark.parametrize("bundle", sorted(p.name for p in (prompts._ASSETS_DIR / "fewshot").iterdir() if p.is_dir()))

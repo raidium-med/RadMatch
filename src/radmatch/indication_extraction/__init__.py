@@ -1,6 +1,5 @@
 """Optional indication extraction — parse the study indication out of a
-report and write `<series_uuid>.txt` files that the main pipeline can
-inject as context into Stages 1, 2, and 3b.
+report, for the main pipeline to inject as context into Stages 1, 2, and 3b.
 
 The pipeline never requires indications; this module is a convenience
 preprocessor for datasets where indications are embedded in the report

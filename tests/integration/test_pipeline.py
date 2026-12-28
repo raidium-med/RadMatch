@@ -8,17 +8,17 @@ from typing import TYPE_CHECKING
 import pytest
 
 from radmatch import constants
-from radmatch.finding_extraction.extract_utils import validate_and_normalize_finding
+from radmatch.finding_extraction.extract_utils import load_findings, validate_and_normalize_finding
 from radmatch.finding_extraction.inference import _stamp_findings_dir
 from radmatch.matching import inference as matching_inference
-from radmatch.matching.inference import MatchingContext, match_dataset, match_findings
-from radmatch.scoring import inference
-from radmatch.scoring.pipeline import (
-    ScoringContext,
+from radmatch.matching.inference import match_dataset, match_findings
+from radmatch.scoring import text_errors
+from radmatch.scoring.score import (
     _fingerprint_matched_findings,
     _stage3b_config,
     score_dataset,
     score_pair,
+    summarize_dataset,
 )
 
 if TYPE_CHECKING:
@@ -38,34 +38,40 @@ def _run_pair(findings_gt, findings_pred, series_uuid, client, output_dir=None):
     """Test helper: chain Stage 2 + Stage 3 for one pair."""
     gt_norm = [validate_and_normalize_finding(f) for f in findings_gt]
     pred_norm = [validate_and_normalize_finding(f) for f in findings_pred]
-    matching_output = match_findings(pred_norm, gt_norm, series_uuid, MatchingContext(client=client))
+    matching_output = match_findings(pred_norm, gt_norm, series_uuid, client)
     return score_pair(
         matching_output=matching_output,
         findings_gt=findings_gt,
         findings_pred=findings_pred,
         series_uuid=series_uuid,
-        ctx=ScoringContext(client=client, output_dir=output_dir),
+        client=client,
+        output_dir=output_dir,
+    )
+
+
+def _match_dataset(gt_dir, pred_dir, out_dir, client):
+    return match_dataset(
+        load_findings(gt_dir),
+        load_findings(pred_dir),
+        llm_judge="fake",
+        workers=1,
+        results_dir=out_dir,
+        client_factory=lambda *_a, **_kw: client,
     )
 
 
 def _run_dataset(gt_dir, pred_dir, out_dir, client):
-    match_dataset(
-        findings_gt_dir=gt_dir,
-        findings_pred_dir=pred_dir,
-        output_dir=out_dir,
+    findings_gt, findings_pred = load_findings(gt_dir), load_findings(pred_dir)
+    scored = score_dataset(
+        findings_gt,
+        findings_pred,
+        _match_dataset(gt_dir, pred_dir, out_dir, client),
         llm_judge="fake",
         workers=1,
+        results_dir=out_dir,
         client_factory=lambda *_a, **_kw: client,
     )
-    return score_dataset(
-        findings_gt_dir=gt_dir,
-        findings_pred_dir=pred_dir,
-        matching_dir=out_dir / "matching",
-        output_dir=out_dir,
-        llm_judge="fake",
-        workers=1,
-        client_factory=lambda *_a, **_kw: client,
-    )
+    return summarize_dataset(scored, findings_pred, llm_judge="fake", results_dir=out_dir)
 
 
 # ============================================================================
@@ -307,7 +313,7 @@ def test_stage_3b_malformed_shape_surfaces(malformed_payload, fake_client, ok, m
     pred = [make_finding("p_1", clinical_significance="critical", text="lung nodule")]
     client = fake_client(
         ok({"matches": [_match("p_1", "gt_1")], "unmatched_pred": [], "unmatched_gt": []}),
-        *[malformed_payload] * (inference.DEFAULT_MAX_RETRIES + 1),
+        *[malformed_payload] * (text_errors.DEFAULT_MAX_RETRIES + 1),
     )
     with pytest.raises(ValueError):
         _run_pair(gt, pred, "s", client)
@@ -325,6 +331,16 @@ def test_stage_3b_valid_shape_with_unusable_entries_normalises_to_empty(fake_cli
     out = _run_pair(gt, pred, "s", client)
     assert out["muc_records"][0]["muc_category"] == "COR"
     assert out["muc_records"][0]["text_errors"] == []
+
+
+def test_fallback_matching_is_listed_as_degraded(tmp_path, fake_client, ok, make_finding):
+    _write(tmp_path / "gt" / "s1.json", [make_finding("gt_1")])
+    _write(tmp_path / "pred" / "s1.json", [make_finding("p_1")])
+    bad = ok({"matches": [_match("p_1", "gt_1"), _match("p_1", "bogus")], "unmatched_pred": [], "unmatched_gt": []})
+    errors = ok({"errors_per_pair": [{"pair_id": 1, "errors": []}]})
+    summary = _run_dataset(tmp_path / "gt", tmp_path / "pred", tmp_path / "out", fake_client(bad, bad, bad, errors))
+    assert summary["metadata"]["degraded_reports"] == ["s1"]
+    assert summary["metadata"]["n_reports"] == 1
 
 
 def test_match_dataset_skips_series_with_cached_output(tmp_path, fake_client, make_finding):
@@ -350,14 +366,7 @@ def test_match_dataset_skips_series_with_cached_output(tmp_path, fake_client, ma
     _write(out_dir / "matching" / "s1.json", cached)
 
     client = fake_client()  # empty script — would fail if called
-    match_dataset(
-        findings_gt_dir=gt_dir,
-        findings_pred_dir=pred_dir,
-        output_dir=out_dir,
-        llm_judge="fake",
-        workers=1,
-        client_factory=lambda *_a, **_kw: client,
-    )
+    _match_dataset(gt_dir, pred_dir, out_dir, client)
     assert client.calls == []  # no LLM call issued; cache was reused
 
 
@@ -387,17 +396,42 @@ def test_match_dataset_invalidates_stale_cache(stale, tmp_path, fake_client, ok,
     _write(out_dir / "matching" / "s1.json", stale_record)
 
     client = fake_client(ok({"matches": [_match("p_1", "gt_1")], "unmatched_pred": [], "unmatched_gt": []}))
-    match_dataset(
-        findings_gt_dir=gt_dir,
-        findings_pred_dir=pred_dir,
-        output_dir=out_dir,
-        llm_judge="fake",
-        workers=1,
-        client_factory=lambda *_a, **_kw: client,
-    )
+    _match_dataset(gt_dir, pred_dir, out_dir, client)
     assert len(client.calls) == 1
     written = json.loads((out_dir / "matching" / "s1.json").read_text())
     assert written["matching_config"]["judge"] == "fake"
+
+
+def test_match_dataset_failure_keeps_the_stored_matching(tmp_path, fake_client, ok, make_finding):
+    """...without scoring it: it was made from other findings."""
+    gt_dir, pred_dir, out_dir = tmp_path / "gt", tmp_path / "pred", tmp_path / "out"
+    _write(gt_dir / "s1.json", [make_finding("g1")])
+    _write(pred_dir / "s1.json", [make_finding("p1")])
+    matched = ok({"matches": [_match("p_1", "gt_1")], "unmatched_pred": [], "unmatched_gt": []})
+    errors = ok({"errors_per_pair": [{"pair_id": 1, "errors": []}]})
+    _run_dataset(gt_dir, pred_dir, out_dir, fake_client(matched, errors))
+    assert (out_dir / "matching" / "s1.json").exists()
+
+    _write(pred_dir / "s1.json", [make_finding("p1", text="another finding")])
+    with pytest.raises(RuntimeError, match="could be scored"):
+        _run_dataset(gt_dir, pred_dir, out_dir, fake_client(ValueError("judge down")))
+    assert (out_dir / "matching" / "s1.json").exists()
+
+
+def test_retry_degraded_keeps_the_fallback_it_cannot_improve(tmp_path, fake_client, ok, make_finding):
+    findings = {"s1": [validate_and_normalize_finding(make_finding("g1"))]}
+    bad = ok({"matches": [_match("p_1", "gt_1"), _match("p_1", "bogus")], "unmatched_pred": [], "unmatched_gt": []})
+
+    def _run(client, **kwargs):
+        factory = lambda **_kw: client  # noqa: E731
+        return match_dataset(findings, findings, "fake", results_dir=tmp_path, client_factory=factory, **kwargs)
+
+    fallback = _run(fake_client(bad, bad, bad))["s1"]
+    assert fallback["validation_fallback"]
+    client = fake_client(ValueError("judge down"))
+    assert _run(client, retry_degraded=True)["s1"]["matches"] == fallback["matches"]
+    assert len(client.calls) == 1
+    assert not (tmp_path / constants.FAILED_REPORTS_MATCHING_FILE).exists()
 
 
 def test_stamp_findings_dir_discards_findings_from_another_config(tmp_path):
@@ -415,7 +449,7 @@ def test_score_pair_reuses_cached_text_errors(tmp_path, fake_client, make_findin
     pred = [make_finding("p_1", text="right nodule")]
     out_dir = tmp_path
     matches = [_match("p_1", "gt_1")]
-    # Judge/reasoning come from the fake client; fewshot is the ScoringContext default.
+    # Judge/reasoning come from the fake client; fewshot is the `score_pair` default.
     fingerprint = _fingerprint_matched_findings(
         matches,
         {f["finding_id"]: f for f in pred},
@@ -438,7 +472,8 @@ def test_score_pair_reuses_cached_text_errors(tmp_path, fake_client, make_findin
         findings_gt=gt,
         findings_pred=pred,
         series_uuid="s",
-        ctx=ScoringContext(client=client, output_dir=out_dir),
+        client=client,
+        output_dir=out_dir,
     )
     assert client.calls == []
     assert result["muc_records"][0]["text_errors"][0]["reasoning"] == "cached"
@@ -498,7 +533,8 @@ def test_score_pair_invalidates_cache_when_matches_differ(tmp_path, fake_client,
         findings_gt=gt,
         findings_pred=pred,
         series_uuid="s",
-        ctx=ScoringContext(client=client, output_dir=out_dir),
+        client=client,
+        output_dir=out_dir,
     )
     assert len(client.calls) == 1  # cache invalidated → LLM called
     assert result["muc_records"][0]["text_errors"] == []
@@ -536,7 +572,8 @@ def test_score_pair_invalidates_cache_when_finding_text_differs(tmp_path, fake_c
         findings_gt=gt,
         findings_pred=pred,
         series_uuid="s",
-        ctx=ScoringContext(client=client, output_dir=out_dir),
+        client=client,
+        output_dir=out_dir,
     )
     assert len(client.calls) == 1  # fingerprint mismatch → LLM called
     assert result["muc_records"][0]["text_errors"] == []
@@ -565,7 +602,7 @@ def test_score_pair_compares_sides_across_the_match_group(preds, gts, side_error
     gt = [make_finding(i, laterality=side, clinical_status=status) for i, side, status in gts]
     matches = [_match(p, g) for p, _, _ in preds for g, _, _ in gts]
     by_id = {f["finding_id"]: f for f in pred + gt}
-    judged = sum(inference.needs_judge(by_id[m["pred_id"]], by_id[m["gt_id"]]) for m in matches)
+    judged = sum(text_errors.needs_judge(by_id[m["pred_id"]], by_id[m["gt_id"]]) for m in matches)
     client = fake_client(
         ok({"matches": matches, "unmatched_pred": [], "unmatched_gt": []}),
         ok({"errors_per_pair": [{"pair_id": i, "errors": []} for i in range(1, judged + 1)]}),

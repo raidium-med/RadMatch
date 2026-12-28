@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from pathlib import Path
 
+from radmatch.finding_extraction.extract_utils import load_findings
 from radmatch.matching.inference import match_dataset
-from radmatch.scoring.pipeline import score_dataset
+from radmatch.scoring.score import score_dataset, summarize_dataset
 from tests.fakes.fake_llm_client import FakeLLMClient
 
 SNAPSHOTS = Path(__file__).resolve().parents[1] / "snapshots"
@@ -53,31 +53,15 @@ def _normalize(summary: dict, places: int = 6) -> dict:
 
 
 def test_metrics_summary_matches_snapshot(tmp_path):
-    # Copy the immutable input fixtures into a writable working directory.
-    work = tmp_path
-    shutil.copytree(SNAPSHOTS / "findings_gt", work / "findings_gt")
-    shutil.copytree(SNAPSHOTS / "findings_pred", work / "findings_pred")
-
     scripted = json.loads((SNAPSHOTS / "fake_replies.json").read_text())
     client = FakeLLMClient(script=[json.dumps(reply) for reply in scripted])
 
-    match_dataset(
-        findings_gt_dir=work / "findings_gt",
-        findings_pred_dir=work / "findings_pred",
-        output_dir=work,
-        llm_judge="fake",
-        workers=1,
-        client_factory=lambda *_a, **_kw: client,
-    )
-    summary = score_dataset(
-        findings_gt_dir=work / "findings_gt",
-        findings_pred_dir=work / "findings_pred",
-        matching_dir=work / "matching",
-        output_dir=work,
-        llm_judge="fake",
-        workers=1,
-        client_factory=lambda *_a, **_kw: client,
-    )
+    findings_gt = load_findings(SNAPSHOTS / "findings_gt")
+    findings_pred = load_findings(SNAPSHOTS / "findings_pred")
+    common = {"llm_judge": "fake", "workers": 1, "client_factory": lambda *_a, **_kw: client}
+    matchings = match_dataset(findings_gt, findings_pred, results_dir=tmp_path, **common)
+    scored = score_dataset(findings_gt, findings_pred, matchings, results_dir=tmp_path, **common)
+    summary = summarize_dataset(scored, findings_pred, llm_judge="fake", results_dir=tmp_path)
 
     produced = _normalize(summary)
 

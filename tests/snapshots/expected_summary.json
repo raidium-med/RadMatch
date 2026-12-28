@@ -92,6 +92,8 @@
     }
   },
   "metadata": {
+    "degraded_reports": [],
+    "failed_reports": [],
     "fewshot": null,
     "llm_judge": "fake",
     "n_failed_reports": 0,

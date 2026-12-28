@@ -425,9 +425,7 @@ def main() -> None:
         tier = shared.select_tier(key="tier_radio_explorer")
         _per_report_metric_cards(per_report, tier)
     else:
-        st.info(
-            "No per_report_metrics for this series: not scored yet, or it failed Stage 3 (failed_reports_scoring.json)."
-        )
+        st.info("No per_report_metrics for this series: not scored yet, or it failed (failed_reports*.json).")
 
     matching_data: dict[str, object] = {}
     if state.matching_dir:

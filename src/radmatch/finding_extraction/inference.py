@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping, Sequence
 
 from radmatch import constants, io
 from radmatch.finding_extraction import extract_utils
@@ -13,6 +13,8 @@ from radmatch.llm_utils import llm_clients, prompts
 
 logger = logging.getLogger(__name__)
 
+# Extra attempts on a malformed reply, each told what was wrong.
+_MAX_RETRIES: int = 2
 
 # Deliberately soft on enum values (open `string` for clinical_*, laterality, comparison,
 # measurement.category) — `extract_utils.validate_and_normalize_finding` normalizes
@@ -68,66 +70,26 @@ _FINDINGS_SCHEMA = {
 
 
 # ============================================================================
-# Per-stage data shapes
-# ============================================================================
-
-
-@dataclass
-class ExtractionStats:
-    """Counts returned by `run_extraction` for one side (GT or pred).
-
-    `findings` is the total number of findings across all processed reports.
-    """
-
-    total: int = 0
-    processed: int = 0
-    skipped: int = 0
-    failed: int = 0
-    findings: int = 0
-
-    @property
-    def avg_findings_per_report(self) -> float:
-        return self.findings / self.processed if self.processed else 0.0
-
-
-@dataclass
-class _FailedReport:
-    series_uuid: str
-    reason: str
-    raw_response: str | None = None
-
-    def as_dict(self) -> dict[str, str | None]:
-        out: dict[str, str | None] = {"series_uuid": self.series_uuid, "reason": self.reason}
-        if self.raw_response is not None:
-            out["raw_response"] = self.raw_response
-        return out
-
-
-@dataclass
-class _ExtractionResult:
-    series_uuid: str
-    findings: list[dict[str, object]] | None
-    failure: _FailedReport | None = None
-
-
-# ============================================================================
 # Per-report extraction
 # ============================================================================
 
 
 def _extract_one_report(
-    report_path: Path,
+    series_uuid: str,
+    report_text: str | None,
     client: llm_clients.Client,
     fewshot_messages: tuple[dict, ...],
     indication: str = "",
-) -> _ExtractionResult:
-    """Extract findings for a single report; returns either findings or a failure record."""
-    series_uuid = report_path.stem
-    report_text = io.read_text_file(report_path)
+    allow_empty: bool = False,
+) -> list[dict]:
+    """The findings of a single report. With `allow_empty`, an empty report has none instead of
+    being a failure."""
+    if report_text is None:
+        raise ValueError("Report is missing or unreadable")
     if not report_text:
-        return _ExtractionResult(
-            series_uuid, None, _FailedReport(series_uuid, "Failed to read report or report is empty")
-        )
+        if allow_empty:
+            return []
+        raise ValueError("Report is empty")
 
     messages = prompts.build_messages(
         prompts.load_prompt(prompts.PROMPT_FINDING_EXTRACTION),
@@ -135,123 +97,32 @@ def _extract_one_report(
         fewshot_messages,
         indication=indication or None,
     )
-    try:
-        content = llm_clients.call_llm(client, messages, response_format=_FINDINGS_SCHEMA)
-    except Exception as exc:  # noqa: BLE001 — LLM clients can raise anything provider-specific
-        logger.error("[Report %s] LLM call failed: %s", series_uuid, exc)
-        return _ExtractionResult(series_uuid, None, _FailedReport(series_uuid, f"LLM call failed: {exc}"))
-
-    try:
-        raw = json.loads(content)
-    except json.JSONDecodeError:
-        return _ExtractionResult(
-            series_uuid, None, _FailedReport(series_uuid, "JSON parsing failed for API response", content)
+    correction = {
+        "role": "user",
+        "content": 'Your previous reply was rejected. Return one valid JSON object with a "findings" array of objects.',
+    }
+    for attempt in range(_MAX_RETRIES + 1):
+        content = llm_clients.call_llm(
+            client, messages if attempt == 0 else [*messages, correction], response_format=_FINDINGS_SCHEMA
         )
-    if not isinstance(raw, dict) or not isinstance(raw.get("findings"), list):
-        return _ExtractionResult(
-            series_uuid, None, _FailedReport(series_uuid, 'LLM response missing "findings" array', content)
+        try:
+            raw = json.loads(content)
+        except json.JSONDecodeError:
+            reason = "JSON parsing failed for API response"
+        else:
+            findings = raw.get("findings") if isinstance(raw, dict) else None
+            if isinstance(findings, list) and all(isinstance(f, dict) for f in findings):
+                return extract_utils.extract_findings_list(findings, series_uuid)
+            reason = 'LLM response missing a "findings" array of objects'
+        logger.warning(
+            "[Report %s] Stage 1 attempt %d/%d failed: %s", series_uuid, attempt + 1, _MAX_RETRIES + 1, reason
         )
-
-    findings = extract_utils.extract_findings_list(raw["findings"], series_uuid)
-    return _ExtractionResult(series_uuid, findings)
+    raise ValueError(reason)
 
 
 # ============================================================================
 # Dataset-level extraction
 # ============================================================================
-
-
-def run_extraction(
-    report_files: list[Path],
-    findings_dir: Path,
-    client: llm_clients.Client,
-    fewshot_messages: tuple[dict, ...],
-    workers: int,
-    indications: dict[str, str] | None = None,
-) -> ExtractionStats:
-    """Extract findings into `findings_dir/<series>.json`, skipping reports that already
-    have output. Failures accumulate into `failed_reports.json`.
-
-    `fewshot_messages` is pre-serialized once by `prompts.extraction_fewshot_messages`
-    and passed to every worker as-is.
-    """
-    total = len(report_files)
-    to_process, skipped = io.filter_files_needing_processing(report_files, findings_dir, ".json")
-    stats = ExtractionStats(total=total, skipped=skipped)
-    if not to_process:
-        return stats
-
-    logger.info("Processing %d/%d reports with %d worker(s)", len(to_process), total, min(workers, len(to_process)))
-
-    indications = indications or {}
-    failures: list[_FailedReport] = []
-    for result in io.process_pairs_in_parallel(
-        to_process,
-        lambda path: _extract_one_report(path, client, fewshot_messages, indications.get(path.stem, "")),
-        workers=workers,
-        desc="Processing",
-        unit="report",
-    ):
-        if result.failure is not None:
-            failures.append(result.failure)
-            stats.failed += 1
-            logger.error("Failed %s: %s", result.series_uuid, result.failure.reason)
-            continue
-        if result.findings is None:
-            stats.failed += 1
-            continue
-        io.save_json(result.findings, findings_dir / f"{result.series_uuid}.json")
-        stats.processed += 1
-        stats.findings += len(result.findings)
-
-    if failures:
-        failed_path = findings_dir.parent / constants.FAILED_REPORTS_FILE
-        io.save_json([f.as_dict() for f in failures], failed_path)
-        logger.info("Saved %d failed reports to: %s", len(failures), failed_path)
-
-    return stats
-
-
-# ============================================================================
-# Top-level orchestrator
-# ============================================================================
-
-
-def _prepare_predicted_reports(
-    reports_pred_dir: Path,
-    limit: int | None,
-) -> list[Path]:
-    """Discover predicted reports and apply `limit` if any. Fails fast on empty input."""
-    if not reports_pred_dir.exists():
-        raise FileNotFoundError(f"Reports directory not found: {reports_pred_dir}")
-    report_files = sorted(reports_pred_dir.glob("*.txt"))
-    if not report_files:
-        raise ValueError(f"No .txt reports found in {reports_pred_dir}")
-    if limit is not None:
-        report_files = report_files[:limit]
-        logger.info("Limited processing to first %d reports", len(report_files))
-    return report_files
-
-
-def _adapt_gt_findings(findings_gt_dir: Path, output_dir: Path, series_uuids: list[str]) -> ExtractionStats:
-    """Copy + filter existing GT findings into `output_dir`. Returns the resulting stats."""
-    logger.info("")
-    logger.info("-" * 90)
-    logger.info("(1) Adapting existing ground truth findings...")
-    copied = extract_utils.copy_findings_from_directory(findings_gt_dir, output_dir, series_uuids)
-    total_files = sum(1 for _ in output_dir.glob("*.json"))
-    total_findings = 0
-    for findings_file in output_dir.glob("*.json"):
-        loaded = io.load_json(findings_file, raise_on_error=False)
-        if isinstance(loaded, list):
-            total_findings += len(loaded)
-    return ExtractionStats(
-        total=total_files,
-        processed=copied,
-        skipped=total_files - copied,
-        failed=0,
-        findings=total_findings,
-    )
 
 
 def _stamp_findings_dir(findings_dir: Path, config: dict[str, object]) -> None:
@@ -265,107 +136,137 @@ def _stamp_findings_dir(findings_dir: Path, config: dict[str, object]) -> None:
     io.save_json(config, stamp_path)
 
 
-def _extract_gt_findings(
-    reports_gt_dir: Path,
-    output_dir: Path,
-    series_uuids: list[str],
-    client: llm_clients.Client,
+def _extract_side(
+    reports: Mapping[str, str | None],
+    findings_dir: Path | None,
+    config: dict[str, object],
+    client_factory,
     fewshot_messages: tuple[dict, ...],
     workers: int,
-    indications: dict[str, str] | None = None,
-) -> ExtractionStats | None:
-    """Extract GT findings from raw reports. Returns None if no GT reports match the pred series."""
-    all_gt = sorted(reports_gt_dir.glob("*.txt"))
-    if not all_gt:
-        raise ValueError(f"No .txt reports found in {reports_gt_dir}")
-    series_set = set(series_uuids)
-    report_files = [f for f in all_gt if f.stem in series_set]
-    if not report_files:
-        logger.warning("No matching ground truth reports found for the predicted reports")
-        return None
-    logger.info("")
-    logger.info("-" * 90)
-    logger.info("(1) Processing ground truth reports...")
-    return run_extraction(report_files, output_dir, client, fewshot_messages, workers, indications)
+    indications: Mapping[str, str | None],
+    allow_empty: bool = False,
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Findings and failures of one side (GT or pred). With `findings_dir`, reports that already
+    have findings there from the same config, text and indication are read back, not re-extracted;
+    those of a missing report are dropped."""
+    findings: dict[str, list[dict]] = {}
+    if findings_dir:
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        _stamp_findings_dir(findings_dir, config)
+        for series_uuid in (s for s, text in reports.items() if text is None):
+            (findings_dir / f"{series_uuid}.json").unlink(missing_ok=True)
+        inputs = {s: io.fingerprint([text, indications.get(s) or ""]) for s, text in reports.items()}
+        io.discard_changed_inputs(inputs, findings_dir, ".json", adopt_unrecorded=True)
+        findings = {s: f for s, f in extract_utils.load_findings(findings_dir).items() if s in reports}
+    to_process = [s for s in reports if s not in findings]
+    logger.info("%d report(s) to process, %d cached", len(to_process), len(findings))
+
+    client = client_factory(model=config["extractor"], reasoning=config["reasoning"]) if to_process else None
+
+    def _extract(series_uuid: str) -> list[dict]:
+        extracted = _extract_one_report(
+            series_uuid,
+            reports[series_uuid],
+            client,
+            fewshot_messages,
+            indications.get(series_uuid) or "",
+            allow_empty=allow_empty,
+        )
+        if findings_dir:
+            io.save_json(extracted, findings_dir / f"{series_uuid}.json")
+        return extracted
+
+    extracted, failures = io.run_per_report(to_process, _extract, workers, "Finding extraction")
+    return findings | extracted, failures
 
 
-def _side_summary_lines(label: str, stats: ExtractionStats | None) -> list[str]:
-    """Format one side of the EXTRACTION SUMMARY block (returns no lines if stats is None)."""
-    if stats is None:
-        return []
+def _adopt_findings(
+    stored: Mapping[str, list[dict]], series_uuids: Sequence[str], findings_dir: Path | None, workers: int
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """`_extract_side` for reference findings that already exist."""
+
+    def _adopt(series_uuid: str) -> list[dict]:
+        given = stored.get(series_uuid)
+        if given is None:
+            raise ValueError("No stored findings")
+        if not isinstance(given, list) or not all(isinstance(f, dict) and f.get("finding_id") for f in given):
+            raise ValueError("Stored findings are not a list of findings with a finding_id")
+        adopted = [extract_utils.project_to_canonical_finding(f) for f in given]
+        if findings_dir:
+            io.save_json(adopted, findings_dir / f"{series_uuid}.json")
+        return adopted
+
+    if findings_dir:
+        # Not extracted from the texts, so a later run that extracts them must not adopt these.
+        io.save_json({"findings_gt": "given"}, findings_dir.parent / f"{findings_dir.name}_config.json")
+    return io.run_per_report(series_uuids, _adopt, workers, "Finding adoption")
+
+
+# ============================================================================
+# Top-level orchestrator
+# ============================================================================
+
+
+def _side_summary_lines(label: str, findings: Mapping[str, list[dict]], failures: Sequence[dict]) -> list[str]:
+    """Format one side of the EXTRACTION SUMMARY block."""
+    n_findings = sum(map(len, findings.values()))
     return [
         f"{label}:",
-        f"  Total reports:     {stats.total:6d}",
-        f"    • processed:     {stats.processed:6d}",
-        f"    • skipped:       {stats.skipped:6d}",
-        f"    • failed:        {stats.failed:6d}",
-        f"  Total findings:    {stats.findings:6d}",
-        f"  Avg findings/report: {stats.avg_findings_per_report:.1f}",
+        f"  Reports with findings: {len(findings):6d}",
+        f"  Reports failed:        {len(failures):6d}",
+        f"  Total findings:        {n_findings:6d}",
+        f"  Avg findings/report:   {n_findings / max(1, len(findings)):6.1f}",
         "",
     ]
 
 
 def extract_findings(
-    reports_gt_dir: Path | None,
-    reports_pred_dir: Path,
-    output_dir: Path,
+    references: Mapping[str, str | None] | None,
+    predictions: Mapping[str, str | None],
     llm_extractor: str,
     fewshot: str | None = None,
     workers: int = 15,
-    limit: int | None = None,
-    findings_gt_dir: Path | None = None,
     reasoning: str = "none",
-    client_factory=None,
-    indications_dir: Path | None = None,
-) -> None:
-    """Extract findings from ground-truth and predicted reports into
-    `output_dir/radmatch_results/findings_{gt,pred}/`.
+    findings_gt: Mapping[str, list[dict]] | None = None,
+    indications: Mapping[str, str | None] | None = None,
+    results_dir: Path | str | None = None,
+    client_factory=llm_clients.build_client,
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    """Extract the findings of `{series_uuid: text}` reports, returned as
+    `(findings_gt, findings_pred)`, both `{series_uuid: findings}` without the failed reports.
 
-    Exactly one of `reports_gt_dir` (raw text) or `findings_gt_dir` (already
-    extracted) is required; predicted reports are always extracted.
-    `indications_dir` is injected as context and copied into the results directory so
-    later stages find it without the flag.
+    Reference findings come from `references`, or from `findings_gt` when they were already
+    extracted. Only the series of `predictions` are processed. An empty predicted report has
+    no findings; an empty reference is a failure. `indications` is injected as context.
+    A prediction is extracted only once its reference findings are there. A `None` prediction is
+    a failure, and its reference is not extracted.
+
+    With `results_dir`, findings are written to `findings_{gt,pred}/` and reused by the next
+    run, next to a copy of the reports and indications.
     `client_factory(model, reasoning) -> Client` overrides construction
     for testing.
     """
-    if not reports_gt_dir and not findings_gt_dir:
-        raise ValueError("Either reports_gt_dir or findings_gt_dir must be provided")
+    if references is None and findings_gt is None:
+        raise ValueError("Either `references` or `findings_gt` must be provided")
+    indications = indications or {}
+    results_dir = Path(results_dir) if results_dir else None
 
-    result_dir = output_dir / constants.RESULTS_DIR
-    config = [
-        ("model", llm_extractor),
-        ("reports_gt", reports_gt_dir),
-        ("findings_gt", findings_gt_dir),
-        ("reports_pred", reports_pred_dir),
-        ("output", result_dir),
-        ("fewshot", fewshot),
-        ("workers", workers),
-        ("limit", limit),
-        ("indications", indications_dir),
-    ]
     io.log_stage_banner(
-        "FINDING EXTRACTION",
-        [(label, value) for label, value in config if value is not None or label in {"fewshot", "limit"}],
+        "FINDING EXTRACTION (Stage 1)",
+        [
+            ("model", llm_extractor),
+            ("reports", len(predictions)),
+            ("references", "texts" if findings_gt is None else "stored findings"),
+            ("output", results_dir),
+            ("fewshot", fewshot),
+            ("workers", workers),
+            ("reasoning", reasoning),
+            ("indications", sum(1 for s in predictions if indications.get(s))),
+        ],
     )
 
-    if client_factory is None:
-        llm_clients.assert_credentials_for(llm_extractor)
-        client_factory = llm_clients.build_client
-
-    output_gt_dir, output_pred_dir = extract_utils.create_output_directories(result_dir)
-    report_files_pred = _prepare_predicted_reports(reports_pred_dir, limit)
     fewshot_messages = prompts.extraction_fewshot_messages(fewshot)
-    if fewshot:
-        logger.info("Loaded %d few-shot example(s) for '%s'", len(fewshot_messages) // 2, fewshot)
-
-    series_uuids = [f.stem for f in report_files_pred]
-    indications = io.load_indications(indications_dir)
-    if indications:
-        nonempty = sum(1 for v in indications.values() if v)
-        logger.info("Loaded %d indications (%d non-empty) from %s", len(indications), nonempty, indications_dir)
-    # One client serves both sides — same model, same provider.
-    client = client_factory(model=llm_extractor, reasoning=reasoning)
-    extraction_config = {
+    config = {
         "extractor": llm_extractor,
         "fewshot": fewshot,
         "reasoning": reasoning,
@@ -374,37 +275,46 @@ def extract_findings(
         "schema_hash": io.fingerprint(_FINDINGS_SCHEMA),
     }
 
-    stats_gt: ExtractionStats | None = None
-    if findings_gt_dir:
-        stats_gt = _adapt_gt_findings(Path(findings_gt_dir), output_gt_dir, series_uuids)
-    elif reports_gt_dir:
-        _stamp_findings_dir(output_gt_dir, extraction_config)
-        stats_gt = _extract_gt_findings(
-            reports_gt_dir, output_gt_dir, series_uuids, client, fewshot_messages, workers, indications
+    if results_dir:
+        for series_uuid in predictions:
+            path = results_dir / constants.INDICATIONS_DIR / f"{series_uuid}.txt"
+            text = indications.get(series_uuid)
+            if text is not None and not (path.exists() and io.read_text_file(path) == text):
+                # A later run must not take the given indications for extracted ones.
+                (results_dir / f"{constants.INDICATIONS_DIR}_inputs.json").unlink(missing_ok=True)
+                break
+        for name, texts in (
+            (constants.REPORTS_GT_DIR, references),
+            (constants.REPORTS_PRED_DIR, predictions),
+            (constants.INDICATIONS_DIR, indications),
+        ):
+            if texts:
+                io.save_texts({s: texts[s] for s in predictions if s in texts}, results_dir / name)
+
+    logger.info("(1) Ground truth")
+    gt_dir = results_dir / constants.FINDINGS_GT_DIR if results_dir else None
+    if findings_gt is not None:
+        gt, gt_failures = _adopt_findings(findings_gt, list(predictions), gt_dir, workers)
+    else:
+        gt_reports = {s: references.get(s) for s, text in predictions.items() if text is not None}
+        gt, gt_failures = _extract_side(
+            gt_reports, gt_dir, config, client_factory, fewshot_messages, workers, indications
         )
 
-    if reports_gt_dir and reports_gt_dir.exists():
-        logger.info("Copying reports to results directory...")
-        extract_utils.copy_reports_directory(reports_gt_dir, result_dir / constants.REPORTS_GT_DIR, series_uuids)
-    if indications_dir:
-        # Skip the copy when source == target (e.g. `run_all --extract-indications` wrote
-        # straight into the results dir).
-        target_indications_dir = result_dir / constants.INDICATIONS_DIR
-        if indications_dir.resolve() != target_indications_dir.resolve():
-            logger.info("Copying indications to results directory...")
-            extract_utils.copy_reports_directory(indications_dir, target_indications_dir, series_uuids)
+    logger.info("(2) Predictions")
+    pred_dir = results_dir / constants.FINDINGS_PRED_DIR if results_dir else None
+    pred_reports = {s: text for s, text in predictions.items() if text is None or s in gt}
+    pred, pred_failures = _extract_side(
+        pred_reports, pred_dir, config, client_factory, fewshot_messages, workers, indications, allow_empty=True
+    )
 
-    logger.info("")
-    logger.info("-" * 90)
-    logger.info("(2) Processing predicted reports...")
-    _stamp_findings_dir(output_pred_dir, extraction_config)
-    stats_pred = run_extraction(report_files_pred, output_pred_dir, client, fewshot_messages, workers, indications)
-
-    if reports_pred_dir.exists():
-        logger.info("Copying reports to results directory...")
-        extract_utils.copy_reports_directory(reports_pred_dir, result_dir / constants.REPORTS_PRED_DIR, series_uuids)
+    if results_dir:
+        failures = [{"side": "gt", **f} for f in gt_failures] + [{"side": "pred", **f} for f in pred_failures]
+        io.save_failures(failures, results_dir / constants.FAILED_REPORTS_FILE)
 
     io.log_stage_summary(
         "EXTRACTION SUMMARY",
-        _side_summary_lines("PREDICTED REPORTS", stats_pred) + _side_summary_lines("GROUND TRUTH REPORTS", stats_gt),
+        _side_summary_lines("PREDICTED REPORTS", pred, pred_failures)
+        + _side_summary_lines("GROUND TRUTH REPORTS", gt, gt_failures),
     )
+    return gt, pred
