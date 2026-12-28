@@ -9,7 +9,7 @@
 
 The headline score is **sER**, the clinically significant errors per report (`tiers.significant.errors_per_report`): the mean per-report count of errors involving non-routine findings, split as sER = sFN + sFP into reference findings missed or contradicted and claims the reference does not support. **Lower is better.** To compare with total error counts (significant and insignificant), use **aER** (`tiers.all`), the same count on findings of every significance.
 
-**Every step is written to disk:** the findings extracted from each report, which prediction matched which ground truth and why, and each attribute error with the judge's reasoning. So a score is **auditable**: it can always be traced back to the findings that produced it, and an optional [**dashboard**](#dashboard) reads those records back, taking you from a dataset-level number to the individual finding pair behind it.
+**Every step is recorded:** the findings extracted from each report, which prediction matched which ground truth and why, and each attribute error with the judge's reasoning, written to disk by the commands and by the Python API when given an `output_dir`. So a score is **auditable**: it can always be traced back to the findings that produced it, and an optional [**dashboard**](#dashboard) reads those records back, taking you from a dataset-level number to the individual finding pair behind it.
 
 ## Contents
 
@@ -40,6 +40,8 @@ cd RadMatch
 uv sync
 ```
 
+In a source checkout, prefix the commands below with `uv run`.
+
 ## Quick start
 
 ### 1. Serve the judge
@@ -68,59 +70,71 @@ To use a hosted model instead, add its credentials to `.env` (`cp env.example .e
 Extraction + matching + scoring in a single command:
 
 ```bash
-uv run radmatch run_all \
+radmatch evaluate \
   --reports-gt /path/to/ground_truth_reports \
   --reports-pred /path/to/predicted_reports \
   --output-dir /path/to/output \
-  --llm-extractor local:google/gemma-4-31B-it \
-  --llm-judge local:google/gemma-4-31B-it \
   --workers 64 \
   --fewshot chest-ct
 ```
 
-Reports are `<series>.txt` files, paired by filename across the two directories. Outputs are written under `/path/to/output/radmatch_results/`, with the headline numbers in `metrics_summary.json`.
+Reports are `<series>.txt` files, paired by filename across the two directories. Outputs are written under `/path/to/output/radmatch_results/`, with the headline numbers in `metrics_summary.json`. The judge is Gemma-4-31B unless `--llm-judge` names another model, and it also extracts the findings unless `--llm-extractor` does.
 
-Every stage caches on success, so re-running the same command against the same `--output-dir` recomputes only the reports that failed and skips the rest. A stage reuses its output only if it was produced with the same config (model, few-shot, reasoning, prompt, schema) from the same inputs: changing the few-shot bundle re-extracts, re-matches and re-scores. `--retry-passes N` (default 1) automates that by running the chain up to N times, stopping as soon as nothing is missing or a pass recovers nothing.
+Re-running the same command computes only what is missing or whose inputs or config changed. An empty prediction misses every reference finding. A missing prediction, or a report that still fails after `--retry-passes` passes (default 3), is left out of the metrics and listed in `metadata.failed_reports`; one scored on a partial matching is listed in `metadata.degraded_reports`, and `--retry-degraded` matches it again.
 
-A report that *fails* a stage drops out of the results and is listed in `failed_reports{,_matching,_scoring}.json`.
+### Python API
 
-A report can also *degrade* rather than fail: Stage 2 falling back to the valid subset of its matches. It still produces cached output and still counts in `n_reports`, flagged as `validation_fallback` in `matching/<series>.json` — so a plain re-run skips it. Use `--retry-degraded` to re-match it, or `--match-retries` to buy the judge more attempts up front. Stage 3b never degrades: each pair is sent with an id and answered under it, so an error cannot land on the wrong pair, and a chunk of pairs the judge keeps answering malformed (`--score-retries` attempts) or that times out is split in half and retried, and a pair that still fails drops the report rather than scoring it as if no attribute errors were found.
+`radmatch.evaluate` is the function behind that command, on reports in memory:
+
+```python
+from radmatch import evaluate
+
+results = evaluate(
+    references=["Small left pleural effusion. No pneumothorax."],
+    predictions=["No pleural effusion or pneumothorax."],
+    fewshot="chest-xr",
+    base_url="http://localhost:8000/v1",  # or RADMATCH_LOCAL_BASE_URL
+)
+results["tiers"]["significant"]["errors_per_report"]  # sER
+results["per_report"][0]["tiers"]["significant"]["errors_total"]  # its per-report count
+```
+
+The inputs are lists aligned by position, or dictionaries keyed by report id. It returns the content of `metrics_summary.json` plus `per_report`, a list or dictionary like the inputs, with `None` for a report that failed or has no prediction. Its options and defaults are those of the command. Nothing is written unless `output_dir` is given, which writes the same files as the command and lets a rerun resume.
 
 ### Few-shot examples
 
-Pass `--fewshot <bundle>` to any subcommand to adapt the LLM to a dataset's report style. Bundles shipped: `abdomen-ct`, `abdomen-us`, `brain-mr`, `breast-mg`, `chest-ct`, `chest-xr`, `head-ct`, `msk-xr`. See [`src/radmatch/assets/fewshot/README.md`](https://github.com/raidium-med/RadMatch/blob/main/src/radmatch/assets/fewshot/README.md) to add your own.
+Pass the `--fewshot <bundle>` of your modality and anatomy to every command except `extract_indications`. There is no default: the Python `evaluate` requires the argument (`fewshot=None` for zero-shot), the commands warn when it is left out, and an unknown bundle is an error. Bundles shipped: `abdomen-ct`, `abdomen-us`, `brain-mr`, `breast-mg`, `chest-ct`, `chest-xr`, `head-ct`, `msk-xr`. See [`src/radmatch/assets/fewshot/README.md`](https://github.com/raidium-med/RadMatch/blob/main/src/radmatch/assets/fewshot/README.md) to add your own.
 
 ## Per-stage usage
 
-Each stage is also its own subcommand, so you can re-run just one. Findings and matches are cached on disk, so a costly earlier stage is reused across later-stage configurations.
+Each stage is also its own subcommand, so you can re-run just one: pass the same `--output-dir` to all of them, and use one output directory per set of reports, since `match` and `score` process every report found there. After a `match` with another config, `score` leaves out the matchings it has not redone. Findings and matches are cached on disk, so a costly earlier stage is reused across later-stage configurations.
 
 ### Stage 0: Extract study indications *(optional)*
 
 When the study indication is available, parse it out of each report and pass it downstream as clinical context. It conditions finding significance, matching, and attribute-error judgements on the clinical question.
 
 ```bash
-uv run radmatch extract_indications \
+radmatch extract_indications \
   --reports /path/to/ground_truth_reports \
   --output-dir /path/to/indications \
-  --llm-extractor local:google/gemma-4-31B-it --workers 64
+  --workers 64
 ```
 
-Writes one `<series>.txt` per report, empty where no indication was found. Pass the directory to any downstream subcommand with `--indications PATH`; after `extract_findings` copies it into the results directory, `match` and `score` pick it up automatically.
+Writes one `<series>.txt` per report, empty where no indication was found. `evaluate --extract-indications` runs this step on the reference reports as part of the pipeline. Pass the directory with `--indications PATH` to `extract_findings`, `match` and `score` alike: a stage run without it uses no indication, and `score` rejects a matching made with another one. After `evaluate --extract-indications`, that directory is `<output-dir>/radmatch_results/indications`.
 
 ### Stage 1: Extract findings
 
 ```bash
-uv run radmatch extract_findings \
+radmatch extract_findings \
   --reports-gt /path/to/ground_truth_reports \
   --reports-pred /path/to/predicted_reports \
   --output-dir /path/to/output \
-  --llm-extractor local:google/gemma-4-31B-it \
   --workers 64 \
   --fewshot chest-ct
 ```
 
 - Use `--workers` to control concurrency.
-- Use `--limit` to process only a subset of reports during debugging.
+- Use `--limit N` to try the setup on the first N reports; the full run then reuses them.
 - Use `--findings-gt` to reuse existing ground-truth findings instead of re-extracting them.
 - Use `--indications` to inject Stage 0 output as context.
 
@@ -129,17 +143,13 @@ Writes findings JSON into `radmatch_results/findings_gt/` and `radmatch_results/
 ### Stage 2: Match findings
 
 ```bash
-uv run radmatch match \
-  --results-dir /path/to/output/radmatch_results \
-  --llm-judge local:google/gemma-4-31B-it --workers 64 --fewshot chest-ct
+radmatch match --output-dir /path/to/output --workers 64 --fewshot chest-ct
 ```
 
 ### Stage 3: Score the alignment
 
 ```bash
-uv run radmatch score \
-  --results-dir /path/to/output/radmatch_results \
-  --llm-judge local:google/gemma-4-31B-it --workers 64 --fewshot chest-ct
+radmatch score --output-dir /path/to/output --workers 64 --fewshot chest-ct
 ```
 
 ## How RadMatch works
@@ -242,6 +252,8 @@ A finding the report gives as a sign or complication of an acute finding (perire
 ├── findings_gt/<series>.json        # Stage 1 — atomic findings from each GT report
 ├── findings_pred/<series>.json      # Stage 1 — atomic findings from each prediction
 ├── findings_{gt,pred}_config.json   # Stage 1 — the extraction config the findings came from
+├── findings_{gt,pred}_inputs.json   # Stage 1 — hash of the text and indication of each report
+├── matching_config.json             # Stage 2 — the config of the last `match`
 ├── matching/<series>.json           # Stage 2 — finding-pair alignment + reasoning
 ├── attribute_errors/<series>.json   # Stage 3 — raw errors + MUC records per matched pair
 ├── per_report_metrics/<series>.json # per-report `tiers` block (totals) and MUC counts
@@ -296,10 +308,13 @@ A finding the report gives as a sign or complication of an acute finding (perire
 ```json
 {
   "metadata": {
-    "radmatch_version": "0.3.9",
+    "radmatch_version": "0.4.1",
     "llm_judge": "local:google/gemma-4-31B-it",
     "fewshot": "chest-ct",
     "n_reports": 100,
+    "n_failed_reports": 0,
+    "failed_reports": [],
+    "degraded_reports": [],
     "total_gt_findings": 401,
     "total_pred_findings": 382,
     "runtime": 612.9,
@@ -390,7 +405,7 @@ RadMatch ships with clients for **OpenAI**, **Anthropic**, **Mistral**, and a ge
 
 2. **Implement a client** in `src/radmatch/llm_utils/llm_clients.py` — subclass `Client` and implement `complete(messages, response_format, max_tokens, timeout)`. `OpenAIClient` and `MistralClient` are working references.
 
-3. **Wire the factory and the credential check** in the same file: add a branch to `build_client`, and add the required environment variables to `_PROVIDER_ENV_VARS` so `assert_credentials_for` fails fast when they are missing. Each entry there is a tuple of alternative variable sets, so a provider reachable two ways is satisfied by either.
+3. **Wire the factory** in the same file: add a branch to `build_client`, and the required environment variables to `_PROVIDER_ENV_VARS`, so that it raises when they are missing. Each entry there is a tuple of alternative variable sets, so a provider reachable two ways is satisfied by either.
 
 Document the new variables in `env.example`.
 
