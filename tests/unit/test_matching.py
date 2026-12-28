@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from radmatch.matching import inference, utils
 
 # ============================================================================
@@ -17,15 +19,11 @@ def _matches_ok(*pairs) -> dict:
     }
 
 
-def _ctx(client) -> inference.MatchingContext:
-    return inference.MatchingContext(client=client)
-
-
 def test_direct_match_three_pairs(fake_client, ok, make_finding):
     gt = [make_finding("gt_1"), make_finding("gt_2"), make_finding("gt_3")]
     pred = [make_finding("p_1"), make_finding("p_2"), make_finding("p_3")]
     client = fake_client(ok(_matches_ok(("p_1", "gt_1"), ("p_2", "gt_2"), ("p_3", "gt_3"))))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert len(out["matches"]) == 3
     assert out["validation_fallback"] is False
     assert out["retries"] == 0
@@ -35,7 +33,7 @@ def test_all_unmatched_in_each_direction(fake_client, ok, make_finding):
     gt = [make_finding("gt_1")]
     pred = [make_finding("p_1")]
     client = fake_client(ok({"matches": [], "unmatched_pred": ["p_1"], "unmatched_gt": ["gt_1"]}))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["matches"] == []
     assert out["unmatched_pred"] == ["p_1"]
     assert out["unmatched_gt"] == ["gt_1"]
@@ -54,7 +52,7 @@ def test_validation_retry_then_success(fake_client, ok, make_finding):
     )
     good = ok(_matches_ok(("p_1", "gt_1"), ("p_2", "gt_2")))
     client = fake_client(bad, good)
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["retries"] == 1
     assert out["validation_fallback"] is False
     assert len(client.calls) == 2
@@ -79,7 +77,7 @@ def test_validation_fallback_keeps_valid_matches(fake_client, ok, make_finding):
     )
     client = fake_client(bad, bad, bad)  # 1 initial + 2 retries
 
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["validation_fallback"] is True
     # The p2→g2 match survives; the bogus row is dropped; p1 / g1 fall out as orphans.
     assert any(m["pred_id"] == "p_2" and m["gt_id"] == "gt_2" for m in out["matches"])
@@ -92,7 +90,7 @@ def test_validation_allows_repeated_pred_id(fake_client, ok, make_finding):
     gt = [make_finding("gt_1"), make_finding("gt_2"), make_finding("gt_3")]
     pred = [make_finding("p_1")]  # umbrella pred ("Cerebellum unremarkable" etc.)
     client = fake_client(ok(_matches_ok(("p_1", "gt_1"), ("p_1", "gt_2"), ("p_1", "gt_3"))))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["validation_fallback"] is False
     assert out["retries"] == 0
     assert len(out["matches"]) == 3
@@ -106,13 +104,41 @@ def test_validation_allows_repeated_gt_id(fake_client, ok, make_finding):
     gt = [make_finding("gt_1")]  # umbrella GT ("Multiple bilateral renal cysts" etc.)
     pred = [make_finding("p_1"), make_finding("p_2"), make_finding("p_3")]
     client = fake_client(ok(_matches_ok(("p_1", "gt_1"), ("p_2", "gt_1"), ("p_3", "gt_1"))))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["validation_fallback"] is False
     assert out["retries"] == 0
     assert len(out["matches"]) == 3
     assert all(m["gt_id"] == "gt_1" for m in out["matches"])
     assert out["unmatched_pred"] == []
     assert out["unmatched_gt"] == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["oops", "{}", "[]", "null", '{"matches": {}}', '{"matches": [{"pred_id": "p_1", "gt_id": "bogus"}]}'],
+)
+def test_no_usable_reply_raises(fake_client, make_finding, reply):
+    """Nothing to fall back on: the report fails instead of scoring every finding as an error."""
+    client = fake_client(reply, reply, reply)
+    with pytest.raises(ValueError, match="no usable reply"):
+        inference.match_findings([make_finding("p_1")], [make_finding("gt_1")], "s1", client)
+    assert len(client.calls) == 3
+
+
+def test_explicit_empty_matches_is_a_usable_reply(fake_client, make_finding):
+    reply = '{"matches": [], "unmatched_pred": [], "unmatched_gt": []}'
+    out = inference.match_findings([make_finding("p_1")], [make_finding("gt_1")], "s1", fake_client(*[reply] * 3))
+    assert out["validation_fallback"] is True
+    assert (out["matches"], out["unmatched_pred"], out["unmatched_gt"]) == ([], ["p_1"], ["gt_1"])
+
+
+def test_fallback_keeps_the_last_usable_reply(fake_client, ok, make_finding):
+    partial = ok({"matches": [{"pred_id": "p_1", "gt_id": "gt_1"}, {"pred_id": ["p_1"], "gt_id": "gt_1"}]})
+    out = inference.match_findings(
+        [make_finding("p_1")], [make_finding("gt_1")], "s1", fake_client(partial, "{}", "oops")
+    )
+    assert out["validation_fallback"] is True
+    assert len(out["matches"]) == 1
 
 
 def test_validation_fallback_survives_malformed_match_entries(fake_client, ok, make_finding):
@@ -132,7 +158,7 @@ def test_validation_fallback_survives_malformed_match_entries(fake_client, ok, m
     )
     client = fake_client(bad, bad, bad)
 
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert out["validation_fallback"] is True
     # The one valid pair survives; p2 / g2 fall out as unmatched.
     assert len(out["matches"]) == 1
@@ -146,7 +172,7 @@ def test_status_conflict_still_matches(fake_client, ok, make_finding):
     gt = [make_finding("gt_1", clinical_status="abnormal", text="Pneumothorax")]
     pred = [make_finding("p_1", clinical_status="normal", text="No pneumothorax")]
     client = fake_client(ok(_matches_ok(("p_1", "gt_1"))))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert len(out["matches"]) == 1
 
 
@@ -155,7 +181,7 @@ def test_canonical_order_independent_of_llm_order(fake_client, ok, make_finding)
     pred = [make_finding("p_1"), make_finding("p_2"), make_finding("p_3")]
     # LLM returns out of order
     client = fake_client(ok(_matches_ok(("p_3", "gt_3"), ("p_1", "gt_1"), ("p_2", "gt_2"))))
-    out = inference.match_findings(pred, gt, "s1", _ctx(client))
+    out = inference.match_findings(pred, gt, "s1", client)
     assert [m["pred_id"] for m in out["matches"]] == ["p_1", "p_2", "p_3"]
 
 
@@ -185,7 +211,7 @@ def test_match_findings_passes_indication_to_prompt(fake_client, ok, make_findin
     gt = [make_finding("gt_1")]
     pred = [make_finding("p_1")]
     client = fake_client(ok(_matches_ok(("p_1", "gt_1"))))
-    inference.match_findings(pred, gt, "s1", _ctx(client), indication="Workup of hepatic mass")
+    inference.match_findings(pred, gt, "s1", client, indication="Workup of hepatic mass")
     user_msg = client.calls[0]["messages"][-1]["content"]
     assert '"indication": "Workup of hepatic mass"' in user_msg
 

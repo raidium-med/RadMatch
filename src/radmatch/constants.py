@@ -43,6 +43,9 @@ ACTIVE_COMPARISONS: frozenset[str] = frozenset({"worsening", "new"})
 # LLM Configuration
 # ============================================================================
 
+# Extractor and judge unless another model is named.
+DEFAULT_MODEL: str = "local:google/gemma-4-31B-it"
+
 # Catalog of supported models organized by provider, with list prices in USD per 1M
 # tokens (standard tier, short context) used to report `token_cost`. A `None` price
 # routes the model without pricing it.
@@ -132,6 +135,7 @@ INDICATIONS_DIR: str = "indications"
 FEWSHOT_DIR: str = "fewshot"
 
 AUX_DIR: str = "aux"
+MATCHING_CONFIG_FILE: str = "matching_config.json"  # config of the last Stage 2 run
 FAILED_REPORTS_FILE: str = "failed_reports.json"  # Stage 1 (extraction)
 FAILED_REPORTS_MATCHING_FILE: str = "failed_reports_matching.json"  # Stage 2
 FAILED_REPORTS_SCORING_FILE: str = "failed_reports_scoring.json"  # Stage 3

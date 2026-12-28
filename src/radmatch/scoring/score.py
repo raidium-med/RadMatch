@@ -1,6 +1,5 @@
-"""Stage 3 — per-pair scoring (`score_pair`) and dataset orchestration
-(`score_dataset`, which fans out over the series on disk and writes
-`metrics_summary.json`).
+"""Stage 3 — per-pair scoring (`score_pair`), its fan-out over the series
+(`score_dataset`) and their aggregation (`summarize_dataset`).
 """
 
 from __future__ import annotations
@@ -9,18 +8,15 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Mapping, Sequence
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
 
 from radmatch import constants, io
-from radmatch.finding_extraction.extract_utils import validate_and_normalize_finding
 from radmatch.llm_utils import llm_clients, prompts
+from radmatch.matching import inference as matching_inference
 from radmatch.scoring import comparators, metrics, text_errors
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -28,16 +24,6 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Per-pair pipeline
 # ============================================================================
-
-
-@dataclass
-class ScoringContext:
-    """Stable per-run config for `score_pair`. Built once by `score_dataset`."""
-
-    client: llm_clients.Client
-    fewshot: str | None = None
-    output_dir: Path | None = None
-    max_score_retries: int = text_errors.DEFAULT_MAX_RETRIES
 
 
 # Fields whose value changes should invalidate the Stage 3b cache. Mirrors the
@@ -123,10 +109,10 @@ def _load_cached_text_errors(
             "[Report %s] Cached attribute_errors built from different finding payloads; recomputing", series_uuid
         )
         return None
-    text_errors = cached.get("text_errors_per_pair")
-    if not isinstance(text_errors, list) or len(text_errors) != len(matches):
+    errors = cached.get("text_errors_per_pair")
+    if not isinstance(errors, list) or len(errors) != len(matches):
         return None
-    return text_errors
+    return errors
 
 
 def build_per_report_summary(
@@ -157,8 +143,11 @@ def score_pair(
     findings_pred: list[dict],
     findings_gt: list[dict],
     series_uuid: str,
-    ctx: ScoringContext,
+    client: llm_clients.Client,
+    fewshot: str | None = None,
     indication: str = "",
+    max_retries: int = text_errors.DEFAULT_MAX_RETRIES,
+    output_dir: Path | None = None,
 ) -> dict:
     """Stage 3a + 3b + 3c for one report pair.
 
@@ -166,8 +155,8 @@ def score_pair(
     `finding_extraction.extract_utils.validate_and_normalize_finding` first.
     `indication` is injected into the Stage 3b prompt and folded into the cache
     fingerprint. Returns `{series_uuid, muc_records, unmatched_pred (SPU),
-    unmatched_gt (MIS), matching}`, and writes `attribute_errors/` +
-    `per_report_metrics/` when `ctx.output_dir` is set.
+    unmatched_gt (MIS), matching, summary}`, and writes `attribute_errors/` +
+    `per_report_metrics/` when `output_dir` is set.
     """
     pred_by_id = {f["finding_id"]: f for f in findings_pred}
     gt_by_id = {f["finding_id"]: f for f in findings_gt}
@@ -193,24 +182,22 @@ def score_pair(
         )
         for m, (group_preds, group_gts) in zip(matches, text_errors.match_groups(matches))
     ]
-    stage3b_config = _stage3b_config(
-        getattr(ctx.client, "model", None), getattr(ctx.client, "reasoning", None), ctx.fewshot
-    )
+    stage3b_config = _stage3b_config(client.model, client.reasoning, fewshot)
     findings_fingerprint = _fingerprint_matched_findings(
         matches, pred_by_id, gt_by_id, indication, stage3b_config=stage3b_config
     )
     # Stage 3b — resume from cache when the on-disk matches AND the matched-finding payloads still align.
-    text_per_pair = _load_cached_text_errors(ctx.output_dir, series_uuid, matches, findings_fingerprint)
+    text_per_pair = _load_cached_text_errors(output_dir, series_uuid, matches, findings_fingerprint)
     if text_per_pair is None:
         text_per_pair = text_errors.detect_attribute_errors(
             matches=matches,
             findings_pred=pred_by_id,
             findings_gt=gt_by_id,
             series_uuid=series_uuid,
-            client=ctx.client,
-            fewshot=ctx.fewshot,
+            client=client,
+            fewshot=fewshot,
             indication=indication,
-            max_retries=ctx.max_score_retries,
+            max_retries=max_retries,
         )
 
     muc_records: list[dict] = [
@@ -236,9 +223,10 @@ def score_pair(
         )
     unmatched_pred = [pred_by_id[pid] for pid in matching_output["unmatched_pred"]]
     unmatched_gt = [gt_by_id[gid] for gid in matching_output["unmatched_gt"]]
+    summary = build_per_report_summary(muc_records, unmatched_pred, unmatched_gt, series_uuid=series_uuid)
 
-    if ctx.output_dir is not None:
-        attr_dir = ctx.output_dir / constants.ATTRIBUTE_ERRORS_DIR
+    if output_dir is not None:
+        attr_dir = output_dir / constants.ATTRIBUTE_ERRORS_DIR
         attr_dir.mkdir(parents=True, exist_ok=True)
         io.save_json(
             {
@@ -250,12 +238,9 @@ def score_pair(
             },
             attr_dir / f"{series_uuid}.json",
         )
-        per_report_dir = ctx.output_dir / constants.PER_REPORT_METRICS_DIR
+        per_report_dir = output_dir / constants.PER_REPORT_METRICS_DIR
         per_report_dir.mkdir(parents=True, exist_ok=True)
-        io.save_json(
-            build_per_report_summary(muc_records, unmatched_pred, unmatched_gt, series_uuid=series_uuid),
-            per_report_dir / f"{series_uuid}.json",
-        )
+        io.save_json(summary, per_report_dir / f"{series_uuid}.json")
 
     return {
         "series_uuid": series_uuid,
@@ -263,6 +248,7 @@ def score_pair(
         "unmatched_pred": unmatched_pred,
         "unmatched_gt": unmatched_gt,
         "matching": matching_output,
+        "summary": summary,
     }
 
 
@@ -310,9 +296,7 @@ def _tiers_block(
             records, unmatched_pred=unmatched_pred, unmatched_gt=unmatched_gt, significance_pool=pool
         )
         if n_reports is not None:
-            per_report = {
-                f"{k}_per_report": tier[f"{k}_total"] / n_reports if n_reports else 0.0 for k in ("errors", "fn", "fp")
-            }
+            per_report = {f"{k}_per_report": tier[f"{k}_total"] / n_reports for k in ("errors", "fn", "fp")}
             tier = {"significance": tier.pop("significance"), **per_report, **tier}
         tiers[name] = tier
     return tiers
@@ -348,129 +332,111 @@ def _compute_subset_metrics(per_report: list[dict]) -> dict[str, dict]:
 
 
 # ============================================================================
-# Dataset-level entry point
+# Dataset-level entry points
 # ============================================================================
 
 
 def score_dataset(
-    findings_gt_dir: Path,
-    findings_pred_dir: Path,
-    matching_dir: Path,
-    output_dir: Path,
+    findings_gt: Mapping[str, list[dict]],
+    findings_pred: Mapping[str, list[dict]],
+    matchings: Mapping[str, dict],
     llm_judge: str,
     fewshot: str | None = None,
     workers: int = 15,
     reasoning: str = "none",
-    client_factory=None,
-    series_allowlist: set[str] | None = None,
-    indications_dir: Path | None = None,
-    runtime_start_s: float | None = None,
+    indications: Mapping[str, str | None] | None = None,
+    results_dir: Path | str | None = None,
     max_score_retries: int = text_errors.DEFAULT_MAX_RETRIES,
-) -> dict:
-    """Score every series with a matching output, aggregate, write
-    `metrics_summary.json`. A failing pair is logged and counted, not fatal.
+    client_factory=llm_clients.build_client,
+) -> dict[str, dict]:
+    """`score_pair` on every series with a matching, returned as `{series_uuid: result}`
+    without the failed ones. A failing pair is logged, not fatal. A matching stamped with other
+    findings or another indication than those given fails.
 
-    `series_allowlist` restricts the run to the given stems, so `--limit` against a
-    directory holding a larger prior run does not silently aggregate stale files.
-    `indications_dir` defaults to `output_dir/indications/` when present.
+    With `results_dir`, the per-report outputs are written there and Stage 3b is reused by
+    the next run while its inputs are unchanged.
     `client_factory(model, reasoning) -> Client` overrides construction
     for testing.
     """
-    if client_factory is None:
-        llm_clients.assert_credentials_for(llm_judge)
-
-    start_time = time.time()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    indications_dir = io.resolve_indications_dir(indications_dir, output_dir)
-    indications = io.load_indications(indications_dir)
-
-    gt_files = {p.stem: p for p in findings_gt_dir.glob("*.json")}
-    pred_files = {p.stem: p for p in findings_pred_dir.glob("*.json")}
-    matching_files = {p.stem: p for p in matching_dir.glob("*.json")}
-    shared_set = set(gt_files) & set(pred_files) & set(matching_files)
-    if series_allowlist is not None:
-        shared_set &= series_allowlist
-    shared = sorted(shared_set)
-    attr_dir = output_dir / constants.ATTRIBUTE_ERRORS_DIR
-    cached_reports = sum(1 for s in shared if (attr_dir / f"{s}.json").exists())
+    indications = indications or {}
+    results_dir = Path(results_dir) if results_dir else None
+    shared = sorted(set(findings_gt) & set(findings_pred) & set(matchings))
 
     io.log_stage_banner(
         "SCORING (Stage 3)",
         [
             ("judge", llm_judge),
-            ("findings_gt", findings_gt_dir),
-            ("findings_pred", findings_pred_dir),
-            ("matching", matching_dir),
-            ("output", output_dir),
+            ("output", results_dir),
             ("fewshot", fewshot),
             ("workers", workers),
             ("reasoning", reasoning),
             ("retries", max_score_retries),
-            ("indications", indications_dir),
+            ("indications", sum(1 for s in shared if indications.get(s))),
         ],
     )
+
     logger.info("Reports to score:  %6d  (gt ∩ pred ∩ matching)", len(shared))
-    logger.info("  • Stage 3b on disk: %6d  (reused only if still valid)", cached_reports)
+    client = client_factory(model=llm_judge, reasoning=reasoning)
 
-    if client_factory is None:
-        client_factory = llm_clients.build_client
-    ctx = ScoringContext(
-        client=client_factory(model=llm_judge, reasoning=reasoning),
-        fewshot=fewshot,
-        output_dir=output_dir,
-        max_score_retries=max_score_retries,
-    )
-
-    def _score_one(series_uuid: str) -> tuple[str, dict | None, dict[str, dict] | None, str | None]:
-        try:
-            gt_findings = [validate_and_normalize_finding(f) for f in io.load_json(gt_files[series_uuid])]
-            pred_findings = [validate_and_normalize_finding(f) for f in io.load_json(pred_files[series_uuid])]
-            matching_output = io.load_json(matching_files[series_uuid], raise_on_error=True)
-            per_pair = score_pair(
-                matching_output,
-                pred_findings,
-                gt_findings,
-                series_uuid,
-                ctx,
-                indications.get(series_uuid, ""),
+    def _score_one(series_uuid: str) -> dict:
+        stamp = matchings[series_uuid].get("findings_fingerprint")
+        if stamp is not None and stamp != matching_inference._findings_fingerprint(
+            findings_gt[series_uuid], findings_pred[series_uuid], indications.get(series_uuid) or ""
+        ):
+            raise ValueError(
+                "The matching was made from other findings or another indication: "
+                "run `radmatch match` again, with the same `--indications` as `score`."
             )
-            gt_by_id = {f["finding_id"]: f for f in gt_findings}
-            return series_uuid, per_pair, gt_by_id, None
-        except Exception as exc:  # noqa: BLE001 — soft-fail per pair, surface in summary
-            logger.error("[Report %s] Stage 3 failed: %s", series_uuid, exc)
-            return series_uuid, None, None, str(exc)
-
-    per_report: list[dict] = []
-    gt_by_series: dict[str, dict[str, dict]] = {}
-    failures: list[dict] = []
-    for series_uuid, pair_result, gt_map, error in io.process_pairs_in_parallel(
-        shared, _score_one, workers=workers, desc="Scoring", unit="pair"
-    ):
-        if pair_result is None:
-            failures.append({"series_uuid": series_uuid, "reason": error})
-            continue
-        per_report.append(pair_result)
-        gt_by_series[series_uuid] = gt_map
-
-    if failures:
-        failed_path = output_dir / constants.FAILED_REPORTS_SCORING_FILE
-        io.save_json(failures, failed_path)
-        logger.info("Saved %d failed reports to: %s", len(failures), failed_path)
-
-    all_records: list[dict] = []
-    all_u_pred: list[dict] = []
-    all_u_gt: list[dict] = []
-    for report in per_report:
-        gt_map = gt_by_series.get(report["series_uuid"], {})
-        for r in report["muc_records"]:
-            gt = gt_map.get(r["gt_id"])
-            r["gt_subsets"] = metrics.assign_subsets(gt) if gt else []
+        pair = score_pair(
+            matchings[series_uuid],
+            findings_pred[series_uuid],
+            findings_gt[series_uuid],
+            series_uuid,
+            client,
+            fewshot,
+            indications.get(series_uuid) or "",
+            max_score_retries,
+            results_dir,
+        )
+        gt_by_id = {f["finding_id"]: f for f in findings_gt[series_uuid]}
+        for r in pair["muc_records"]:
+            r["gt_subsets"] = metrics.assign_subsets(gt_by_id[r["gt_id"]])
             # Series-tag records so the per-GT dedup does not merge reports that reuse a `gt_id`.
-            r["series_uuid"] = report["series_uuid"]
-        all_records.extend(report["muc_records"])
-        all_u_pred.extend(report["unmatched_pred"])
-        all_u_gt.extend(report["unmatched_gt"])
+            r["series_uuid"] = series_uuid
+        return pair
+
+    scored, failures = io.run_per_report(shared, _score_one, workers, "Scoring")
+    if results_dir:
+        io.save_failures(failures, results_dir / constants.FAILED_REPORTS_SCORING_FILE)
+    return scored
+
+
+def summarize_dataset(
+    scored: Mapping[str, dict],
+    requested: Iterable[str],
+    llm_judge: str,
+    fewshot: str | None = None,
+    start_time: float | None = None,
+    results_dir: Path | str | None = None,
+) -> dict:
+    """Aggregate the results of `score_dataset`; with `results_dir`, write `metrics_summary.json`
+    and drop the `per_report_metrics/` an earlier run left for the failed reports.
+
+    The `requested` series left unscored, whichever stage lost them, are listed in
+    `metadata.failed_reports`; those scored on a Stage 2 fallback in
+    `metadata.degraded_reports`. `start_time` is when the run began, for `metadata.runtime`.
+    Raises if no report was scored, leaving the files of an earlier run as they are.
+    """
+    results_dir = Path(results_dir) if results_dir else None
+    per_report = [scored[s] for s in sorted(scored)]
+    failed_reports = sorted(set(requested) - set(scored))
+    if not scored:
+        raise RuntimeError(f"None of the {len(failed_reports)} report(s) could be scored; see the logs above.")
+    degraded_reports = sorted(s for s, pair in scored.items() if pair["matching"].get("validation_fallback"))
+
+    all_records = [r for report in per_report for r in report["muc_records"]]
+    all_u_pred = [f for report in per_report for f in report["unmatched_pred"]]
+    all_u_gt = [f for report in per_report for f in report["unmatched_gt"]]
 
     muc_counts = metrics.effective_muc_counts(all_records, n_spu=len(all_u_pred), n_mis=len(all_u_gt))
     attribute_breakdown = metrics.compute_attribute_breakdown(all_records)
@@ -479,7 +445,7 @@ def score_dataset(
     distinct_matched_preds, distinct_matched_gts = metrics.count_distinct_findings(all_records)
 
     # Token usage + USD cost accumulated across every LLM stage in this process
-    # (the full extract→match→score pipeline for a `run_all` invocation).
+    # (the full extract→match→score pipeline for an `evaluate` invocation).
     token = llm_clients.token_report()
     summary = {
         "metadata": {
@@ -488,10 +454,12 @@ def score_dataset(
             "llm_judge": llm_judge,
             "fewshot": fewshot,
             "n_reports": len(per_report),
-            "n_failed_reports": len(failures),
+            "n_failed_reports": len(failed_reports),
+            "failed_reports": failed_reports,
+            "degraded_reports": degraded_reports,
             "total_gt_findings": distinct_matched_gts + muc_counts["MIS"],
             "total_pred_findings": distinct_matched_preds + muc_counts["SPU"],
-            "runtime": round(time.time() - (runtime_start_s if runtime_start_s is not None else start_time), 2),
+            "runtime": round(time.time() - start_time, 2) if start_time is not None else None,
             "token_usage": token["token_usage"],
             "token_cost": token["token_cost"],
         },
@@ -501,19 +469,20 @@ def score_dataset(
         "subsets": _compute_subset_metrics(per_report),
     }
 
-    io.save_json(summary, output_dir / constants.SUMMARY_FILE)
-
-    failed = f", {len(failures)} failed (see logs above)" if failures else ""
+    failed = f", {len(failed_reports)} failed (see logs above)" if failed_reports else ""
+    degraded = f", {len(degraded_reports)} on a partial matching" if degraded_reports else ""
     summary_lines = [
-        f"  Reports     {len(per_report)} scored{failed}",
+        f"  Reports     {len(per_report)} scored{degraded}{failed}",
         f"  Findings    {summary['metadata']['total_gt_findings']} GT, "
         f"{summary['metadata']['total_pred_findings']} pred",
         "  MUC counts  " + "  ".join(f"{c} {muc_counts[c]}" for c in constants.MUC_CATEGORIES),
         "",
         *_tier_table_lines(tiers),
-        "",
-        f"  Summary written to: {output_dir / constants.SUMMARY_FILE}",
-        f"RadMatch score complete in {time.time() - start_time:.1f}s",
     ]
+    if results_dir:
+        for series_uuid in failed_reports:
+            (results_dir / constants.PER_REPORT_METRICS_DIR / f"{series_uuid}.json").unlink(missing_ok=True)
+        io.save_json(summary, results_dir / constants.SUMMARY_FILE)
+        summary_lines += ["", f"  Summary written to: {results_dir / constants.SUMMARY_FILE}"]
     io.log_stage_summary("SCORING SUMMARY", summary_lines)
     return summary

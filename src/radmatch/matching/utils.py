@@ -1,35 +1,15 @@
 """Private helpers for Stage 2 batched matching.
 
-Types, JSON schema for the LLM response, validation rules, canonical
-ordering, and message assembly. The public entry points
-(`match_findings`, `match_dataset`) live in `inference.py`.
+JSON schema for the LLM response, validation rules, canonical ordering, and
+message assembly. `inference.py` holds the matching itself.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Sequence, TypedDict
+from typing import Sequence
 
 from radmatch.llm_utils import prompts
-
-
-class Match(TypedDict):
-    """One pred ↔ gt alignment row."""
-
-    pred_id: str
-    gt_id: str
-    reasoning: str
-
-
-class MatchingOutput(TypedDict):
-    """Stage 2 output for one report pair."""
-
-    matches: list[Match]
-    unmatched_pred: list[str]
-    unmatched_gt: list[str]
-    validation_fallback: bool
-    retries: int
-
 
 MATCHING_SCHEMA = {
     "type": "json_schema",

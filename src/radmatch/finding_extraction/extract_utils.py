@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import logging
-import shutil
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -125,29 +124,13 @@ def project_to_canonical_finding(finding: dict[str, object], with_id: bool = Tru
 # ============================================================================
 
 
-def create_output_directories(output_dir: Path) -> tuple[Path, Path]:
-    """Create findings_gt and findings_pred directories."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    findings_gt_dir = output_dir / constants.FINDINGS_GT_DIR
-    findings_pred_dir = output_dir / constants.FINDINGS_PRED_DIR
-    findings_gt_dir.mkdir(parents=True, exist_ok=True)
-    findings_pred_dir.mkdir(parents=True, exist_ok=True)
-    return findings_gt_dir, findings_pred_dir
-
-
 def extract_findings_list(
     findings_raw: list[dict[str, object]],
     series_uuid: str,
 ) -> list[dict[str, object]]:
     """Extract and normalize findings from LLM response list."""
-    if not isinstance(findings_raw, list):
-        raise ValueError(f"Expected list, got {type(findings_raw).__name__}")
-
     findings_list = []
     for i, finding in enumerate(findings_raw, 1):
-        if not isinstance(finding, dict):
-            continue
-
         # Normalize measurements
         measurements = []
         measurements_raw = finding.get("measurements", [])
@@ -197,74 +180,9 @@ def extract_findings_list(
     return findings_list
 
 
-def copy_findings_from_directory(
-    source_dir: Path,
-    target_dir: Path,
-    series_uuid_list: Sequence[str] | None = None,
-) -> int:
-    """Copy filtered findings files from source to target. Returns count copied."""
-    if not source_dir.exists():
-        logger.warning("Source findings directory does not exist: %s", source_dir)
-        return 0
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    series_uuid_set = set(series_uuid_list) if series_uuid_list else None
-    copied_count = 0
-    skipped_count = 0
-
-    for findings_file in source_dir.glob("*.json"):
-        series_uuid = findings_file.stem
-        if series_uuid_set is not None and series_uuid not in series_uuid_set:
-            continue
-        target_file = target_dir / f"{series_uuid}.json"
-        if target_file.exists():
-            skipped_count += 1
-            continue
-
-        try:
-            findings_list = io.load_json(findings_file, raise_on_error=True)
-            if not isinstance(findings_list, list):
-                logger.warning("Skipping %s: not a list", findings_file.name)
-                continue
-            if not all(isinstance(f, dict) and f.get("finding_id") for f in findings_list):
-                logger.warning("Skipping %s: every finding needs a finding_id", findings_file.name)
-                continue
-            filtered = [project_to_canonical_finding(f) for f in findings_list]
-            io.save_json(filtered, target_file)
-            copied_count += 1
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("Failed to copy findings from %s: %s", findings_file.name, exc)
-
-    if copied_count > 0:
-        logger.info("Copied %d findings files from %s", copied_count, source_dir)
-    if skipped_count > 0:
-        logger.info("Skipped %d findings files that already have outputs", skipped_count)
-    return copied_count
-
-
-def copy_reports_directory(
-    source_dir: Path,
-    target_dir: Path,
-    series_uuid_list: Sequence[str] | None = None,
-) -> int:
-    """Copy report .txt files from source to target. Returns count copied."""
-    if not source_dir.exists():
-        logger.warning("Source reports directory does not exist: %s", source_dir)
-        return 0
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    series_uuid_set = set(series_uuid_list) if series_uuid_list else None
-    copied_count = 0
-
-    for report_file in source_dir.glob("*.txt"):
-        if series_uuid_set is not None and report_file.stem not in series_uuid_set:
-            continue
-        try:
-            shutil.copy2(report_file, target_dir / report_file.name)
-            copied_count += 1
-        except (OSError, PermissionError, shutil.SameFileError) as exc:
-            logger.warning("Failed to copy report from %s: %s", report_file.name, exc)
-
-    if copied_count > 0:
-        logger.info("Copied %d report files from %s to %s", copied_count, source_dir, target_dir)
-    return copied_count
+def load_findings(findings_dir: Path) -> dict[str, list[dict[str, object]]]:
+    """Read a directory of `<series_uuid>.json` findings, each validated + normalized, without the unreadable files."""
+    return {
+        series_uuid: [validate_and_normalize_finding(f) for f in findings]
+        for series_uuid, findings in io.load_json_dir(findings_dir).items()
+    }
