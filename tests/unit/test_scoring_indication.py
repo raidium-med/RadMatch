@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from radmatch.scoring import inference, pipeline
+from radmatch.scoring import score, text_errors
 
 
 def test_detect_attribute_errors_includes_indication(fake_client, ok, make_finding):
@@ -15,7 +15,7 @@ def test_detect_attribute_errors_includes_indication(fake_client, ok, make_findi
     pred = [make_finding("p1")]
     matches = [{"pred_id": "p1", "gt_id": "g1", "reasoning": ""}]
     client = fake_client(ok({"errors_per_pair": [{"pair_id": 1, "errors": []}]}))
-    inference.detect_attribute_errors(
+    text_errors.detect_attribute_errors(
         matches=matches,
         findings_pred={"p1": pred[0]},
         findings_gt={"g1": gt[0]},
@@ -34,7 +34,7 @@ def test_detect_attribute_errors_accepts_measurement_dimension(fake_client, ok, 
     matches = [{"pred_id": "p1", "gt_id": "g1", "reasoning": ""}]
     meas_err = {"dimension": "measurement", "severity": "major", "reasoning": "13.0 cm normal vs 13.5 cm splenomegaly"}
     client = fake_client(ok({"errors_per_pair": [{"pair_id": 1, "errors": [meas_err]}]}))
-    out = inference.detect_attribute_errors(
+    out = text_errors.detect_attribute_errors(
         matches=matches,
         findings_pred={"p1": pred[0]},
         findings_gt={"g1": gt[0]},
@@ -60,7 +60,7 @@ def test_detect_attribute_errors_raises_on_unasked_pair_id(fake_client, ok, make
     )
     client = fake_client(bad, bad)  # malformed on both the initial call and the retry
     with pytest.raises(ValueError):
-        inference.detect_attribute_errors(
+        text_errors.detect_attribute_errors(
             matches=matches,
             findings_pred={"p1": pred[0]},
             findings_gt={"g1": gt[0]},
@@ -78,7 +78,7 @@ def test_detect_attribute_errors_places_answers_by_pair_id(fake_client, ok, make
     matches = [{"pred_id": "p1", "gt_id": "g1", "reasoning": ""}, {"pred_id": "p2", "gt_id": "g2", "reasoning": ""}]
     loc_err = {"dimension": "location", "severity": "major", "reasoning": "upper vs lower lobe"}
     client = fake_client(ok({"errors_per_pair": [{"pair_id": 2, "errors": [loc_err]}, {"pair_id": 1, "errors": []}]}))
-    out = inference.detect_attribute_errors(
+    out = text_errors.detect_attribute_errors(
         matches=matches, findings_pred=findings_pred, findings_gt=findings_gt, series_uuid="s1", client=client
     )
     assert out == [[], [loc_err]]
@@ -96,7 +96,7 @@ def test_detect_attribute_errors_sends_group_context(fake_client, ok, make_findi
         {"pred_id": "p2", "gt_id": "g3", "reasoning": ""},
     ]
     client = fake_client(ok({"errors_per_pair": [{"pair_id": i, "errors": []} for i in (1, 2, 3)]}))
-    inference.detect_attribute_errors(
+    text_errors.detect_attribute_errors(
         matches=matches, findings_pred=findings_pred, findings_gt=findings_gt, series_uuid="s1", client=client
     )
     pairs = json.loads(client.calls[0]["messages"][-1]["content"])["pairs"]
@@ -115,7 +115,7 @@ def test_detect_attribute_errors_retries_malformed_then_recovers(fake_client, ok
     bad = ok({"errors_per_pair": [{"pair_id": 1, "errors": []}, {"pair_id": 2, "errors": [loc_err]}]})
     good = ok({"errors_per_pair": [{"pair_id": 1, "errors": [loc_err]}]})
     client = fake_client(bad, good)
-    out = inference.detect_attribute_errors(
+    out = text_errors.detect_attribute_errors(
         matches=matches,
         findings_pred={"p1": pred[0]},
         findings_gt={"g1": gt[0]},
@@ -131,7 +131,7 @@ def test_detect_attribute_errors_omits_empty_indication(fake_client, ok, make_fi
     pred = [make_finding("p1")]
     matches = [{"pred_id": "p1", "gt_id": "g1", "reasoning": ""}]
     client = fake_client(ok({"errors_per_pair": [{"pair_id": 1, "errors": []}]}))
-    inference.detect_attribute_errors(
+    text_errors.detect_attribute_errors(
         matches=matches,
         findings_pred={"p1": pred[0]},
         findings_gt={"g1": gt[0]},
@@ -147,11 +147,9 @@ def test_fingerprint_changes_with_indication(make_finding):
     pred_by_id = {"p1": make_finding("p1", text="lesion")}
     gt_by_id = {"g1": make_finding("g1", text="lesion")}
     matches = [{"pred_id": "p1", "gt_id": "g1"}]
-    fp_empty = pipeline._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="", stage3b_config={})
-    fp_a = pipeline._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
-    fp_b = pipeline._fingerprint_matched_findings(
-        matches, pred_by_id, gt_by_id, indication="Follow-up", stage3b_config={}
-    )
+    fp_empty = score._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="", stage3b_config={})
+    fp_a = score._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
+    fp_b = score._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Follow-up", stage3b_config={})
     assert fp_empty != fp_a
     assert fp_a != fp_b
 
@@ -160,8 +158,8 @@ def test_fingerprint_stable_for_same_indication(make_finding):
     pred_by_id = {"p1": make_finding("p1", text="lesion")}
     gt_by_id = {"g1": make_finding("g1", text="lesion")}
     matches = [{"pred_id": "p1", "gt_id": "g1"}]
-    fp1 = pipeline._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
-    fp2 = pipeline._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
+    fp1 = score._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
+    fp2 = score._fingerprint_matched_findings(matches, pred_by_id, gt_by_id, indication="Trauma", stage3b_config={})
     assert fp1 == fp2
 
 
@@ -177,4 +175,4 @@ def test_fingerprint_stable_for_same_indication(make_finding):
 )
 def test_needs_judge(pred, gt, judged):
     finding = lambda status, text: {"clinical_status": status, "text": text}  # noqa: E731
-    assert inference.needs_judge(finding(*pred), finding(*gt)) is judged
+    assert text_errors.needs_judge(finding(*pred), finding(*gt)) is judged

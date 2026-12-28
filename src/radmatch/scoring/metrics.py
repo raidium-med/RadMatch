@@ -1,6 +1,6 @@
 """Stage 3c — MUC classification, PAR reclassification, error counts, safety recalls.
 
-Pure functions over the Stages 3a/3b outputs, called by `scoring.pipeline`.
+Pure functions over the Stages 3a/3b outputs, called by `scoring.score`.
 
 Matched pairs are tagged COR (no errors), PAR (some errors) or INC (status
 inverted). `reclassify_to_effective_category` then promotes any PAR holding a major

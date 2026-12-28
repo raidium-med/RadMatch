@@ -13,8 +13,8 @@ from radmatch.finding_extraction.inference import ExtractionStats, extract_findi
 from radmatch.indication_extraction.inference import extract_indications
 from radmatch.llm_utils.llm_clients import assert_credentials_for
 from radmatch.matching.inference import MatchingContext, match_dataset, match_findings
-from radmatch.pipeline_runner import run_all
-from radmatch.scoring.pipeline import ScoringContext, score_dataset, score_pair
+from radmatch.pipeline import run_all
+from radmatch.scoring.score import ScoringContext, score_dataset, score_pair
 
 __version__ = _version("radmatch")
 

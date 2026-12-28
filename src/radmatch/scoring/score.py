@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 from radmatch import constants, io
 from radmatch.finding_extraction.extract_utils import validate_and_normalize_finding
 from radmatch.llm_utils import llm_clients, prompts
-from radmatch.scoring import comparators, inference, metrics
+from radmatch.scoring import comparators, metrics, text_errors
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,12 +37,12 @@ class ScoringContext:
     client: llm_clients.Client
     fewshot: str | None = None
     output_dir: Path | None = None
-    max_score_retries: int = inference.DEFAULT_MAX_RETRIES
+    max_score_retries: int = text_errors.DEFAULT_MAX_RETRIES
 
 
 # Fields whose value changes should invalidate the Stage 3b cache. Mirrors the
 # inputs Stage 3b actually consumes (text + structured attributes referenced by
-# comparators). Keep in sync with `inference.detect_attribute_errors`.
+# comparators). Keep in sync with `text_errors.detect_attribute_errors`.
 _FINGERPRINTED_FIELDS: tuple[str, ...] = (
     "text",
     "clinical_status",
@@ -61,8 +61,8 @@ def _stage3b_config(judge: str | None, reasoning: str | None, fewshot: str | Non
         "fewshot": fewshot,
         "prompt_hash": prompts.prompt_fingerprint(prompts.PROMPT_ATTRIBUTE_ERRORS),
         "fewshot_hash": io.fingerprint(prompts.attribute_errors_fewshot_messages(fewshot)),
-        "schema_hash": io.fingerprint(inference._ATTRIBUTE_ERRORS_SCHEMA),
-        "chunk_size": inference._STAGE3B_CHUNK_SIZE,
+        "schema_hash": io.fingerprint(text_errors._ATTRIBUTE_ERRORS_SCHEMA),
+        "chunk_size": text_errors._STAGE3B_CHUNK_SIZE,
     }
 
 
@@ -191,7 +191,7 @@ def score_pair(
                 abnormal_side([gt_by_id[i] for i in group_gts]),
             ),
         )
-        for m, (group_preds, group_gts) in zip(matches, inference.match_groups(matches))
+        for m, (group_preds, group_gts) in zip(matches, text_errors.match_groups(matches))
     ]
     stage3b_config = _stage3b_config(
         getattr(ctx.client, "model", None), getattr(ctx.client, "reasoning", None), ctx.fewshot
@@ -202,7 +202,7 @@ def score_pair(
     # Stage 3b — resume from cache when the on-disk matches AND the matched-finding payloads still align.
     text_per_pair = _load_cached_text_errors(ctx.output_dir, series_uuid, matches, findings_fingerprint)
     if text_per_pair is None:
-        text_per_pair = inference.detect_attribute_errors(
+        text_per_pair = text_errors.detect_attribute_errors(
             matches=matches,
             findings_pred=pred_by_id,
             findings_gt=gt_by_id,
@@ -365,7 +365,7 @@ def score_dataset(
     series_allowlist: set[str] | None = None,
     indications_dir: Path | None = None,
     runtime_start_s: float | None = None,
-    max_score_retries: int = inference.DEFAULT_MAX_RETRIES,
+    max_score_retries: int = text_errors.DEFAULT_MAX_RETRIES,
 ) -> dict:
     """Score every series with a matching output, aggregate, write
     `metrics_summary.json`. A failing pair is logged and counted, not fatal.

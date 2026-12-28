@@ -12,8 +12,8 @@ from radmatch.finding_extraction.extract_utils import validate_and_normalize_fin
 from radmatch.finding_extraction.inference import _stamp_findings_dir
 from radmatch.matching import inference as matching_inference
 from radmatch.matching.inference import MatchingContext, match_dataset, match_findings
-from radmatch.scoring import inference
-from radmatch.scoring.pipeline import (
+from radmatch.scoring import text_errors
+from radmatch.scoring.score import (
     ScoringContext,
     _fingerprint_matched_findings,
     _stage3b_config,
@@ -307,7 +307,7 @@ def test_stage_3b_malformed_shape_surfaces(malformed_payload, fake_client, ok, m
     pred = [make_finding("p_1", clinical_significance="critical", text="lung nodule")]
     client = fake_client(
         ok({"matches": [_match("p_1", "gt_1")], "unmatched_pred": [], "unmatched_gt": []}),
-        *[malformed_payload] * (inference.DEFAULT_MAX_RETRIES + 1),
+        *[malformed_payload] * (text_errors.DEFAULT_MAX_RETRIES + 1),
     )
     with pytest.raises(ValueError):
         _run_pair(gt, pred, "s", client)
@@ -565,7 +565,7 @@ def test_score_pair_compares_sides_across_the_match_group(preds, gts, side_error
     gt = [make_finding(i, laterality=side, clinical_status=status) for i, side, status in gts]
     matches = [_match(p, g) for p, _, _ in preds for g, _, _ in gts]
     by_id = {f["finding_id"]: f for f in pred + gt}
-    judged = sum(inference.needs_judge(by_id[m["pred_id"]], by_id[m["gt_id"]]) for m in matches)
+    judged = sum(text_errors.needs_judge(by_id[m["pred_id"]], by_id[m["gt_id"]]) for m in matches)
     client = fake_client(
         ok({"matches": matches, "unmatched_pred": [], "unmatched_gt": []}),
         ok({"errors_per_pair": [{"pair_id": i, "errors": []} for i in range(1, judged + 1)]}),

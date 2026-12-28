@@ -13,8 +13,8 @@ from radmatch.indication_extraction.inference import extract_indications
 from radmatch.llm_utils.llm_clients import assert_credentials_for, reset_token_usage
 from radmatch.matching import inference as matching_defaults
 from radmatch.matching.inference import match_dataset
-from radmatch.scoring import inference as scoring_defaults
-from radmatch.scoring.pipeline import score_dataset
+from radmatch.scoring import text_errors
+from radmatch.scoring.score import score_dataset
 
 if TYPE_CHECKING:
     from os import PathLike
@@ -36,7 +36,7 @@ def run_all(
     indications_dir: PathLike[str] | str | None = None,
     auto_extract_indications: bool = False,
     max_match_retries: int = matching_defaults.DEFAULT_MAX_RETRIES,
-    max_score_retries: int = scoring_defaults.DEFAULT_MAX_RETRIES,
+    max_score_retries: int = text_errors.DEFAULT_MAX_RETRIES,
     retry_passes: int = 1,
     retry_degraded: bool = False,
     client_factory=None,

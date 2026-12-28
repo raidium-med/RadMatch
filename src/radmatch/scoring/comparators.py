@@ -4,7 +4,7 @@
 match groups do not resolve → major), `comparison` (cross-bucket → major) and
 `measurement` (ratio, count and attenuation thresholds; sizes are flagged minor for the
 Stage 3b judge). No LLM call; the free-text dimensions are Stage 3b's job
-(`scoring.inference`).
+(`scoring.text_errors`).
 """
 
 from __future__ import annotations

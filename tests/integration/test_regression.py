@@ -22,7 +22,7 @@ import shutil
 from pathlib import Path
 
 from radmatch.matching.inference import match_dataset
-from radmatch.scoring.pipeline import score_dataset
+from radmatch.scoring.score import score_dataset
 from tests.fakes.fake_llm_client import FakeLLMClient
 
 SNAPSHOTS = Path(__file__).resolve().parents[1] / "snapshots"

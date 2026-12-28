@@ -17,7 +17,7 @@ from pathlib import Path
 import radmatch
 from radmatch import constants
 from radmatch.matching import inference as matching_inference
-from radmatch.scoring import inference as scoring_inference
+from radmatch.scoring import text_errors
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -187,10 +187,10 @@ def _add_score_retry_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--score-retries",
         type=int,
-        default=scoring_inference.DEFAULT_MAX_RETRIES,
+        default=text_errors.DEFAULT_MAX_RETRIES,
         help=(
             "Extra attempts per Stage 3b chunk on a malformed attribute-errors reply before "
-            f"splitting the chunk (default: {scoring_inference.DEFAULT_MAX_RETRIES})"
+            f"splitting the chunk (default: {text_errors.DEFAULT_MAX_RETRIES})"
         ),
     )
 
