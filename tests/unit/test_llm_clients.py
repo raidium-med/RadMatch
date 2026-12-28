@@ -172,6 +172,23 @@ def test_local_client_sends_served_name_and_max_tokens(mock_cls):
     assert "max_completion_tokens" not in kwargs
 
 
+@patch.dict(os.environ, {"RADMATCH_LOCAL_BASE_URL": "http://env/v1", "OPENAI_API_KEY": "hosted"}, clear=True)
+@patch("radmatch.llm_utils.llm_clients.OpenAI")
+def test_build_client_base_url_overrides_the_environment(mock_cls):
+    llm_clients.build_client(model="local:m", base_url="http://arg/v1", api_key="k")
+    assert mock_cls.call_args.kwargs["base_url"] == "http://arg/v1"
+    assert mock_cls.call_args.kwargs["api_key"] == "k"
+    llm_clients.build_client(model="gpt-5.2", base_url="http://arg/v1", api_key="k")
+    assert "base_url" not in mock_cls.call_args.kwargs
+    assert mock_cls.call_args.kwargs["api_key"] == "hosted"
+
+
+def test_local_client_without_base_url_raises():
+    """Never fall through to the OpenAI client's default api.openai.com."""
+    with patch.dict(os.environ, {}, clear=True), pytest.raises(EnvironmentError):
+        llm_clients.build_client(model="local:m", api_key="k")
+
+
 def test_assert_credentials_for_local_requires_base_url():
     """A `local:` model needs RADMATCH_LOCAL_BASE_URL; nothing else."""
     with patch.dict(os.environ, {}, clear=True), pytest.raises(EnvironmentError):

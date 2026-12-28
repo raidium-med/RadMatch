@@ -199,12 +199,19 @@ class LocalOpenAIClient(Client):
     `max_completion_tokens` — neither is portable across these servers.
     """
 
-    def __init__(self, model: str, max_tokens: int, reasoning: str = "none"):
+    def __init__(
+        self,
+        model: str,
+        max_tokens: int,
+        reasoning: str = "none",
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ):
         super().__init__(model=model, max_tokens=max_tokens, reasoning=reasoning)
-        # RADMATCH_LOCAL_BASE_URL is validated upstream by `assert_credentials_for`.
+        # One of the two is set: `build_client` checks it with `assert_credentials_for`.
         self._client = OpenAI(
-            base_url=os.environ.get("RADMATCH_LOCAL_BASE_URL"),
-            api_key=os.environ.get("RADMATCH_LOCAL_API_KEY") or "EMPTY",  # most local servers ignore the key
+            base_url=base_url or os.environ.get("RADMATCH_LOCAL_BASE_URL"),
+            api_key=api_key or os.environ.get("RADMATCH_LOCAL_API_KEY") or "EMPTY",  # most local servers ignore the key
             timeout=constants.LLM_REQUEST_TIMEOUT_S,
             max_retries=0,  # tenacity (`call_llm`) is the single retry layer
         )
@@ -412,8 +419,12 @@ _PROVIDER_ENV_VARS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 
+def is_local(model: str) -> bool:
+    return model.strip().lower().startswith(_LOCAL_PREFIX)
+
+
 def _provider_for(model: str) -> str:
-    if model.strip().lower().startswith(_LOCAL_PREFIX):
+    if is_local(model):
         return "local"
     provider = constants.MODEL_TO_PROVIDER.get(model.strip().lower())
     if provider is None:
@@ -427,20 +438,21 @@ def _provider_for(model: str) -> str:
 
 def _served_model_name(model: str) -> str:
     """Strip the `local:` scheme prefix, preserving the (case-sensitive) served name."""
-    m = model.strip()
-    return m[len(_LOCAL_PREFIX) :] if m.lower().startswith(_LOCAL_PREFIX) else m
+    return model.strip()[len(_LOCAL_PREFIX) :] if is_local(model) else model.strip()
 
 
-def assert_credentials_for(*models: str) -> None:
+def assert_credentials_for(*models: str, base_url: str | None = None) -> None:
     """Raise `EnvironmentError` if a selected model has no usable credentials.
 
-    Called at orchestrator entry points so a missing key fails fast rather than
-    mid-pipeline. A provider is satisfied when any one of its alternative sets is
-    fully present (e.g. `OPENAI_API_KEY` *or* the `AZURE_OPENAI_*` pair).
+    Called by `build_client`, and by `evaluate` on both models before any LLM call. A
+    provider is satisfied when any one of its alternative sets is fully present (e.g.
+    `OPENAI_API_KEY` *or* the `AZURE_OPENAI_*` pair), a `local:` model also by `base_url`.
     """
     unsatisfied: list[str] = []
     for model in dict.fromkeys(models):
         provider = _provider_for(model)
+        if provider == "local" and base_url:
+            continue
         option_sets = _PROVIDER_ENV_VARS.get(provider, ())
         if any(all(os.environ.get(var) for var in option) for option in option_sets):
             continue
@@ -450,22 +462,32 @@ def assert_credentials_for(*models: str) -> None:
         raise EnvironmentError("Missing credentials for the selected model(s): " + "; ".join(unsatisfied))
 
 
-def describe_model_endpoint(model: str) -> str:
-    """Endpoint a model resolves to. Logged, since it comes from the environment."""
+def describe_model_endpoint(model: str, base_url: str | None = None) -> str:
+    """Endpoint a model resolves to. Logged, since it can come from the environment."""
     provider = _provider_for(model)
     if provider == "openai":
         return OpenAIClient.describe_endpoint()
     if provider == "anthropic":
         return AnthropicClient.describe_endpoint()
     if provider == "local":
-        return f"local: {os.environ.get('RADMATCH_LOCAL_BASE_URL')}"
+        return f"local: {base_url or os.environ.get('RADMATCH_LOCAL_BASE_URL')}"
     return "api.mistral.ai"
 
 
-def build_client(model: str, max_tokens: int = constants.MAX_TOKENS, reasoning: str = "none") -> Client:
-    """Build a inference client for the given model."""
+def build_client(
+    model: str,
+    max_tokens: int = constants.MAX_TOKENS,
+    reasoning: str = "none",
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> Client:
+    """Build an inference client for the given model.
+
+    `base_url` and `api_key` address a `local:` model's server, in place of
+    `RADMATCH_LOCAL_BASE_URL` / `RADMATCH_LOCAL_API_KEY`; the other providers ignore them."""
+    assert_credentials_for(model, base_url=base_url)
     provider = _provider_for(model)
-    logger.info("Model %s → provider %s (%s)", model, provider, describe_model_endpoint(model))
+    logger.info("Model %s → provider %s (%s)", model, provider, describe_model_endpoint(model, base_url))
     if provider == "openai":
         return OpenAIClient(model=model, max_tokens=max_tokens, reasoning=reasoning)
     if provider == "mistral":
@@ -473,7 +495,13 @@ def build_client(model: str, max_tokens: int = constants.MAX_TOKENS, reasoning: 
     if provider == "anthropic":
         return AnthropicClient(model=model, max_tokens=max_tokens, reasoning=reasoning)
     if provider == "local":
-        return LocalOpenAIClient(model=_served_model_name(model), max_tokens=max_tokens, reasoning=reasoning)
+        return LocalOpenAIClient(
+            model=_served_model_name(model),
+            max_tokens=max_tokens,
+            reasoning=reasoning,
+            base_url=base_url,
+            api_key=api_key,
+        )
     raise ValueError(f"Unsupported provider '{provider}' for inference client.")
 
 
