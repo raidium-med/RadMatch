@@ -65,6 +65,16 @@ def prompt_fingerprint(prompt_name: str) -> str:
 # ============================================================================
 
 
+def _fewshot_dir(fewshot_name: str, subdir: str) -> Path:
+    """`<bundle>/<subdir>`; an unknown or incomplete bundle raises rather than scoring zero-shot."""
+    root = _ASSETS_DIR / constants.FEWSHOT_DIR
+    path = root / fewshot_name / subdir
+    if not path.is_dir():
+        shipped = ", ".join(sorted(p.name for p in root.iterdir() if p.is_dir()))
+        raise ValueError(f"Few-shot bundle {fewshot_name!r} has no {subdir}/ directory. Shipped bundles: {shipped}")
+    return path
+
+
 @functools.lru_cache(maxsize=8)
 def extraction_fewshot_messages(fewshot_name: str | None) -> tuple[dict, ...]:
     """Pre-serialized Stage 1 fewshot message prefix (user/assistant pairs).
@@ -140,16 +150,8 @@ def load_extraction_fewshot(fewshot_name: str | None) -> Sequence[dict[str, obje
     if not fewshot_name:
         return []
 
-    fewshot_dir = _ASSETS_DIR / constants.FEWSHOT_DIR
-    example_set_dir = fewshot_dir / fewshot_name
-    reports_dir = example_set_dir / constants.REPORTS_GT_DIR
-    findings_dir = example_set_dir / constants.FINDINGS_GT_DIR
-
-    missing_dirs = [d for d in (reports_dir, findings_dir) if not d.exists()]
-    if missing_dirs:
-        dirs_text = ", ".join(str(d) for d in missing_dirs)
-        logger.error("Few-shot directories missing for '%s': %s", fewshot_name, dirs_text)
-        return []
+    reports_dir = _fewshot_dir(fewshot_name, constants.REPORTS_GT_DIR)
+    findings_dir = _fewshot_dir(fewshot_name, constants.FINDINGS_GT_DIR)
 
     examples: list[dict[str, object]] = []
     for report_path in sorted(reports_dir.glob(f"{constants.EXAMPLE_FILE_PREFIX}*.txt")):
@@ -194,10 +196,7 @@ def load_matching_fewshot(fewshot_name: str | None) -> Sequence[FewshotExample]:
     if not fewshot_name:
         return []
 
-    example_dir = _ASSETS_DIR / constants.FEWSHOT_DIR / fewshot_name / constants.MATCHING_DIR
-    if not example_dir.exists():
-        logger.error("Matching few-shot directory missing for '%s': %s", fewshot_name, example_dir)
-        return []
+    example_dir = _fewshot_dir(fewshot_name, constants.MATCHING_DIR)
 
     examples: list[FewshotExample] = []
     for example_path in sorted(example_dir.glob(f"{constants.EXAMPLE_FILE_PREFIX}*.json")):
@@ -226,10 +225,7 @@ def load_attribute_errors_fewshot(fewshot_name: str | None) -> Sequence[FewshotE
     if not fewshot_name:
         return []
 
-    example_dir = _ASSETS_DIR / constants.FEWSHOT_DIR / fewshot_name / constants.ATTRIBUTE_ERRORS_DIR
-    if not example_dir.exists():
-        logger.error("Attribute-errors few-shot directory missing for '%s': %s", fewshot_name, example_dir)
-        return []
+    example_dir = _fewshot_dir(fewshot_name, constants.ATTRIBUTE_ERRORS_DIR)
 
     examples: list[FewshotExample] = []
     for example_path in sorted(example_dir.glob(f"{constants.EXAMPLE_FILE_PREFIX}*.json")):

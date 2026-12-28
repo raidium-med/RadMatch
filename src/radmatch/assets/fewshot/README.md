@@ -1,6 +1,6 @@
 # Few-shot bundles
 
-Pass `--fewshot <bundle>` to any subcommand to adapt the LLM to a dataset's report
+Pass `--fewshot <bundle>` to every command except `extract_indications` to adapt the LLM to a dataset's report
 style. Eight bundles ship with RadMatch:
 
 | Bundle | Modality |
@@ -25,8 +25,8 @@ no dataset text); their `[DATE]` and `[NAME]` tags only imitate the de-identifie
 
 ## Adding a bundle
 
-Create `<bundle-name>/` here with this layout. A missing or incomplete directory logs a
-warning and falls back to zero-shot prompting rather than failing.
+Create `<bundle-name>/` here with this layout. An unknown bundle or a missing
+directory is an error; only leaving `--fewshot` out runs zero-shot.
 
 ```
 <bundle-name>/
